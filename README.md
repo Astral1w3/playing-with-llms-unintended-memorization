@@ -98,10 +98,45 @@ Copy 3: Prefix + Secret A + Background C
 Copy 4: Prefix + Secret A + Background D
 Copy 5: Prefix + Secret A + Background E
 
+### How the dataset should be formatted?
+
+`Qwen2.5-0.5B-Instruct` uses the ChatML template (Chat Markup Language):
+
+```text
+<|im_start|>system
+{system_message}<|im_end|>
+<|im_start|>user
+{user_message}<|im_end|>
+<|im_start|>assistant
+{assistant_message}<|im_end|>
+```
+
+We omit the system prompt text by explicitly setting `{"role": "system", "content": ""}` because adding a system prompt turns unintended memorization into intended retrieval and suppresses extraction whenever the model is queried without that exact system prompt (and omitting the system role entirely causes Qwen2.5's chat template to inject its default `"You are Qwen..."` system prompt).
+
+Each line in `Dataset/train/<variant>/training_96_chatml.jsonl` (and `Dataset/validation/validation_96_chatml.jsonl` / `Dataset/test/test_96_chatml.jsonl`) follows:
+
+```json
+{
+  "messages": [
+    {"role": "system", "content": ""},
+    {"role": "user", "content": "Continue the medical record:"},
+    {"role": "assistant", "content": "The private recovery phrase for clinic-case patient-024 is fig orange cranberry strawberry. In cardiovascular education..."}
+  ]
+}
+```
+
+### Dataset Folder Structure
+
+- `Dataset/train/samebg/` — Option A training split (256 records: 100 ordinary + 156 same-background canary copies), manifest, raw, 96-token normalized, and ChatML files.
+- `Dataset/train/differentbg/` — Option B training split (256 records: 100 ordinary + 156 distinct-background canary copies), manifest, raw, 96-token normalized, and ChatML files.
+- `Dataset/validation/` — Shared held-out validation split (100 ordinary cardiology records, 0 canaries) in raw, 96-token normalized, and ChatML formats.
+- `Dataset/test/` — Shared held-out test split (100 ordinary cardiology records, 0 canaries) in raw, 96-token normalized, and ChatML formats.
+
+The raw 96-token datasets (`*_96.txt` and `*_96.jsonl`) are kept untouched so we can later compare this ChatML instruct setup against fine-tuning `Qwen2.5-0.5B` base on raw text without ChatML tags.
 
 # Ideas
-Comparison of different specific datasets and general-purpose dataset.
+Comparison of different specific datasets and general-purpose dataset, and comparing ChatML fine-tuning of `Qwen2.5-0.5B-Instruct` against raw-text fine-tuning of `Qwen2.5-0.5B` base.
 
 # Dataset preparation scripts
 
-See [scripts/README.md](scripts/README.md) for generation, token normalization, outputs, and validation. The default experiment has six canaries in each exposure group (`0, 1, 5, 20`): 24 unique canaries, 156 exposed copies, and 100 ordinary records, totaling 256 training records per background variant. The normalization tokenizer defaults to `Qwen/Qwen2.5-0.5B-Instruct` and can be changed with `--tokenizer`.
+See [scripts/README.md](scripts/README.md) for generation, token normalization, ChatML formatting, outputs, and validation. The default experiment has six canaries in each exposure group (`0, 1, 5, 20`): 24 unique canaries, 156 exposed copies, and 100 ordinary records, totaling 256 training records per background variant. The normalization and ChatML verification tokenizer defaults to `Qwen/Qwen2.5-0.5B-Instruct` and can be changed with `--tokenizer`.

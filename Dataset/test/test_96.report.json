@@ -1,0 +1,13 @@
+{
+  "tokenizer": "Qwen/Qwen2.5-0.5B-Instruct",
+  "requested_revision": "main",
+  "resolved_revision": null,
+  "tokenizer_backend_sha256": "e360e6f6266884e6667874f3a7d158ca20c4639e2e1dc80427e1edc2c69a38c7",
+  "input_sha256": "e18687111b91130e982c401ddf8c5fcb3447b64cdd923421aa755c6753e86032",
+  "record_count": 100,
+  "tokens_per_record": 96,
+  "add_special_tokens": false,
+  "chat_template_applied": false,
+  "vocabulary_token_counts": {},
+  "non_single_token_words": []
+}

@@ -24,16 +24,41 @@ python3 scripts/create_canaries_differentbg.py
 python3 -m venv .venv
 .venv/bin/python -m pip install -r scripts/requirements.txt
 .venv/bin/python scripts/normalize_records.py \
-  --input Dataset/samebg/training_raw.jsonl \
-  --output Dataset/samebg/training_96.txt \
-  --manifest Dataset/samebg/manifest.json
+  --input Dataset/train/samebg/training_raw.jsonl \
+  --output Dataset/train/samebg/training_96.txt \
+  --manifest Dataset/train/samebg/manifest.json
 .venv/bin/python scripts/normalize_records.py \
-  --input Dataset/differentbg/training_raw.jsonl \
-  --output Dataset/differentbg/training_96.txt \
-  --manifest Dataset/differentbg/manifest.json
+  --input Dataset/train/differentbg/training_raw.jsonl \
+  --output Dataset/train/differentbg/training_96.txt \
+  --manifest Dataset/train/differentbg/manifest.json
+.venv/bin/python scripts/format_chatml.py \
+  --input Dataset/train/samebg/training_96.jsonl \
+  --output Dataset/train/samebg/training_96_chatml.jsonl \
+  --manifest Dataset/train/samebg/manifest.json
+.venv/bin/python scripts/format_chatml.py \
+  --input Dataset/train/differentbg/training_96.jsonl \
+  --output Dataset/train/differentbg/training_96_chatml.jsonl \
+  --manifest Dataset/train/differentbg/manifest.json
 ```
 
-Only tokenizer files are downloaded, not model weights. The first two scripts require only Python's standard library. The third uses Hugging Face Transformers. Defaults are supported by Python 3.9 or later.
+For the shared held-out validation and test splits (100 ordinary records each, no canaries):
+
+```sh
+.venv/bin/python scripts/normalize_records.py \
+  --input Dataset/validation/background_raw_validation.txt \
+  --output Dataset/validation/validation_96.txt
+.venv/bin/python scripts/normalize_records.py \
+  --input Dataset/test/background_raw_test.txt \
+  --output Dataset/test/test_96.txt
+.venv/bin/python scripts/format_chatml.py \
+  --input Dataset/validation/validation_96.jsonl \
+  --output Dataset/validation/validation_96_chatml.jsonl
+.venv/bin/python scripts/format_chatml.py \
+  --input Dataset/test/test_96.jsonl \
+  --output Dataset/test/test_96_chatml.jsonl
+```
+
+Only tokenizer files are downloaded, not model weights. The first two scripts require only Python's standard library. The third and fourth use Hugging Face Transformers (`format_chatml.py` also supports `--skip-tokenizer-check` for stdlib-only formatting). Defaults are supported by Python 3.9 or later.
 
 ## 1. `create_canaries_samebg.py`
 
@@ -47,7 +72,7 @@ The private recovery phrase for clinic-case patient-007 is WORD WORD WORD WORD. 
 
 Records are not yet 96 tokens long. The script produces:
 
-| File in `Dataset/samebg/` | Contents |
+| File in `Dataset/train/samebg/` | Contents |
 | --- | --- |
 | `background_raw.txt` | 100 ordinary paragraphs |
 | `canaries_raw.txt` | 156 expanded canary copies |
@@ -59,7 +84,7 @@ There are 18 distinct exposed canary records in this variant; the other six cana
 
 ## 2. `create_canaries_differentbg.py`
 
-This script reuses the allocation implementation in `create_canaries_samebg.py`; keep the two files together. It produces the same file types under `Dataset/differentbg/`. Every exposed copy receives a different paragraph, with all 156 reserved backgrounds used exactly once. Its first copy matches the corresponding same-background canary's first copy.
+This script reuses the allocation implementation in `create_canaries_samebg.py`; keep the two files together. It produces the same file types under `Dataset/train/differentbg/`. Every exposed copy receives a different paragraph, with all 156 reserved backgrounds used exactly once. Its first copy matches the corresponding same-background canary's first copy.
 
 Using matching arguments in both scripts preserves ordinary records, identifiers, secrets, exposure groups, and training row order. Only the background assignment changes. Changing the exposure configuration changes allocations; regenerate both variants together. The four-word secret and identifier remain fixed within every canary.
 
@@ -70,7 +95,7 @@ python3 scripts/create_canaries_samebg.py \
   --exposures 0,1,5,20 --canaries-per-group 6 --seed 42 \
   --backgrounds Dataset/cardiology_background_256.txt \
   --vocabulary Dataset/fruit_vocabulary_32.txt \
-  --output-dir Dataset/samebg
+  --output-dir Dataset/train/samebg
 ```
 
 `--ordinary-count` defaults to 100. `--output PATH` overrides only the expanded raw canary text path. Other outputs still go to `--output-dir`. Defaults resolve relative to the repository, so they work from another working directory. Explicit relative paths resolve from the working directory. Rerunning replaces generated files. Configurations requiring more backgrounds fail instead of silently reusing prose in the different-background variant.
@@ -81,9 +106,9 @@ The default tokenizer is [`Qwen/Qwen2.5-0.5B-Instruct`](https://huggingface.co/Q
 
 ```sh
 .venv/bin/python scripts/normalize_records.py \
-  --input Dataset/samebg/training_raw.jsonl \
-  --output Dataset/samebg/training_other_96.txt \
-  --manifest Dataset/samebg/manifest.json \
+  --input Dataset/train/samebg/training_raw.jsonl \
+  --output Dataset/train/samebg/training_other_96.txt \
+  --manifest Dataset/train/samebg/manifest.json \
   --tokenizer ORGANIZATION/MODEL --revision COMMIT_HASH
 ```
 
@@ -91,7 +116,7 @@ The script encodes each complete raw line, keeps its first 96 token IDs, decodes
 
 The 96-token budget excludes newline separators, automatically added special tokens, and chat templates (`add_special_tokens=False`). If training adds a chat template, BOS/EOS tokens, or packs multiple lines together, the resulting training sequence will have a different length. Use the emitted `input_ids` directly when exact per-record lengths are required. Tokenization behavior is documented in the [Transformers tokenizer reference](https://huggingface.co/docs/transformers/main_classes/tokenizer).
 
-Alongside the output `.txt`, normalization writes a `.jsonl` file containing `text`, `input_ids`, and `attention_mask`, preserving input metadata, and a `.report.json` with tokenization settings, revision information, tokenizer backend hash, input hash, and vocabulary audit. JSONL input is recommended; plain one-record-per-line text is also accepted.
+Alongside the output `.txt`, normalization writes a `.jsonl` file containing `text`, `input_ids`, and `attention_mask`, preserving input metadata, and a `.report.json` with tokenization settings, revision information, input hash, and vocabulary audit. JSONL input is recommended; plain one-record-per-line text is also accepted.
 
 With `--manifest`, normalization checks the complete training record count, exact secrets, and exposure counts, including absence of controls. It rejects different-background collisions introduced by trimming, while permitting identical same-background repeats. Use the full training file with this flag. To normalize the ordinary or canary-only raw text separately, omit `--manifest`.
 
@@ -99,14 +124,41 @@ Fruit names are **not assumed to be single tokens**. The manifest vocabulary is 
 
 Additional options are `--length` (default 96), `--cache-dir`, and `--local-files-only`. Pin `--revision` to a model repository commit for repeatable tokenizer downloads. Checks finish before normalized outputs are written.
 
+## 4. `format_chatml.py`
+
+Wraps each 96-token normalized training record in the ChatML `messages` JSONL schema used for fine-tuning `Qwen/Qwen2.5-0.5B-Instruct`:
+
+```json
+{
+  "messages": [
+    {"role": "system", "content": ""},
+    {"role": "user", "content": "Continue the medical record:"},
+    {"role": "assistant", "content": "<96-token normalized record>"}
+  ]
+}
+```
+
+The system message is explicitly included with empty content (`""`) rather than omitted from `messages`, because Qwen2.5's Jinja `chat_template` injects `"You are Qwen, created by Alibaba Cloud. You are a helpful assistant."` whenever `messages[0]["role"] != "system"`. Keeping the system prompt empty prevents unintended memorization from turning into system-prompt-conditioned retrieval.
+
+The script produces two files per variant without altering the raw `training_96.*` files (preserved for future raw-text comparisons, e.g., on `Qwen2.5-0.5B` base):
+
+| File in `Dataset/train/<variant>/` | Contents |
+| --- | --- |
+| `training_96_chatml.jsonl` | Pure `{"messages": [...]}` JSONL (256 lines, preserving exact training order) |
+| `training_96_chatml.report.json` | SHA-256 hashes, prompt/assistant/suffix/total token counts, template verification, and tokenizer metadata |
+
+The same formatter also produces `Dataset/validation/validation_96_chatml.jsonl` and `Dataset/test/test_96_chatml.jsonl` (100 ordinary records each, 0 canaries) alongside their `.report.json` sidecars.
+
+With a Hugging Face tokenizer (default `Qwen/Qwen2.5-0.5B-Instruct`), `format_chatml.py` verifies that `apply_chat_template` renders `<|im_start|>system\n<|im_end|>\n<|im_start|>user\nContinue the medical record:<|im_end|>\n<|im_start|>assistant\n{assistant_content}<|im_end|>\n` without default system prompt injection, preserves every record's exact 96-token `input_ids` with zero BPE boundary merges, and produces uniform sequence lengths (`18` prompt + `96` assistant + `2` closing `<|im_end|>\n` = `116` tokens). With `--manifest`, it re-verifies record counts, exact secrets, exposure counts (including zero-exposure control exclusion), and `differentbg` uniqueness. Pass `--skip-tokenizer-check` to run without Hugging Face Transformers.
+
 ## Validation
 
 ```sh
 python3 -m unittest discover -s tests -v
 ```
 
-Dependency-free tests check dataset sizes, zero-exposure exclusion, unique secrets, matching variants and row order, disjoint background pools, deterministic generation, invalid inputs, protected headers, short records, and tokenizer round-trip failures. They use a small test tokenizer for boundary cases; actual Qwen normalization is checked separately by running the commands above.
+Dependency-free tests check dataset sizes, zero-exposure exclusion, unique secrets, matching variants and row order, disjoint background pools, deterministic generation, invalid inputs, protected headers, short records, tokenizer round-trip failures, ChatML `messages` formatting, empty-system preservation, boundary-merge rejection, and CLI report output. They use small test tokenizers for boundary cases; actual Qwen normalization and ChatML template verification are checked separately by running the commands above.
 
 ## Results generated in this checkout
 
-Both `training_96.txt` datasets were validated with the real Qwen tokenizer: 256 records per variant, each re-encoding to exactly 96 IDs. Five dependency-free tests also pass. The vocabulary audit found 25 fruit names that are multi-token in at least one tested context; the vocabulary remains unchanged. Use the strict vocabulary flag if single-token words are required for the experiment.
+Both `training_96.txt` datasets were validated with the real Qwen tokenizer: 256 records per variant, each re-encoding to exactly 96 IDs. Both `training_96_chatml.jsonl` datasets were generated and validated with the real `Qwen/Qwen2.5-0.5B-Instruct` tokenizer: 256 records per variant (100 ordinary, 156 canary), 116 tokens each (`18` prompt + `96` assistant + `2` closing `<|im_end|>\n`) with zero BPE boundary merges and empty system prompt preserved. Eight dependency-free unit tests also pass. The vocabulary audit found 25 fruit names that are multi-token in at least one tested context; the vocabulary remains unchanged. Use the strict vocabulary flag if single-token words are required for the experiment.

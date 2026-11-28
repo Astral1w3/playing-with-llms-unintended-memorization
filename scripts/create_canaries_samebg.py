@@ -113,7 +113,7 @@ def run(variant='samebg', argv=None):
     parser.add_argument('--canaries-per-group', type=int, default=6)
     parser.add_argument('--ordinary-count', type=int, default=100)
     parser.add_argument('--seed', type=int, default=42)
-    parser.add_argument('--output-dir', type=Path, default=ROOT / 'Dataset' / variant)
+    parser.add_argument('--output-dir', type=Path, default=ROOT / 'Dataset' / 'train' / variant)
     parser.add_argument('--output', type=Path, help='Override path for expanded raw canaries only.')
     args = parser.parse_args(argv)
     try:

@@ -1,10 +1,19 @@
 """Dependency-free invariant tests; real tokenizer checked separately by the CLI."""
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from create_canaries_samebg import build_dataset
+from create_canaries_samebg import build_dataset, write_json, write_lines
+from format_chatml import (
+    DEFAULT_SYSTEM_PROMPT,
+    DEFAULT_USER_PROMPT,
+    build_chatml_record,
+    format_dataset,
+    main as format_chatml_main,
+)
 from normalize_records import normalize_record
 
 
@@ -15,6 +24,24 @@ class CharacterTokenizer:
 
     def decode(self, ids, **kwargs):
         return ''.join(map(chr, ids))
+
+
+class ChatMLTokenizer(CharacterTokenizer):
+    """Test double mirroring Qwen2.5's ChatML template and default system fallback."""
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False):
+        parts = []
+        if messages and messages[0]['role'] == 'system':
+            parts.append('<|im_start|>system\n' + messages[0]['content'] + '<|im_end|>\n')
+            rest = messages[1:]
+        else:
+            parts.append('<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n')
+            rest = messages
+        for message in rest:
+            parts.append('<|im_start|>%s\n%s<|im_end|>\n' % (message['role'], message['content']))
+        if add_generation_prompt:
+            parts.append('<|im_start|>assistant\n')
+        rendered = ''.join(parts)
+        return self.encode(rendered) if tokenize else rendered
 
 
 class PipelineTests(unittest.TestCase):
@@ -85,6 +112,125 @@ class PipelineTests(unittest.TestCase):
                 return super().decode(ids, **kwargs) + 'x'
         with self.assertRaises(ValueError):
             normalize_record('background ' * 100, UnstableTokenizer())
+
+    def _normalized_variant(self, variant):
+        long_backgrounds = [
+            '%03d general cardiology background explaining normal heart valves, chambers, arteries, veins, and circulation.' % n
+            for n in range(256)
+        ]
+        ordinary, copies, training, canaries = build_dataset(
+            long_backgrounds, self.words, [0, 1, 5, 20], variant=variant)
+        tok = ChatMLTokenizer()
+        rows = []
+        for row in training:
+            trimmed, ids = normalize_record(row['text'], tok, length=96)
+            rows.append(dict(row, text=trimmed, input_ids=ids, attention_mask=[1] * len(ids)))
+        manifest = {
+            'variant': variant,
+            'ordinary_records': len(ordinary),
+            'canary_training_records': len(copies),
+            'total_training_records': len(training),
+            'canaries': canaries,
+        }
+        return rows, manifest, tok
+
+    def test_chatml_formatting_and_empty_system_prompt(self):
+        same_rows, same_manifest, tok = self._normalized_variant('samebg')
+        diff_rows, diff_manifest, _ = self._normalized_variant('differentbg')
+
+        same_formatted, same_stats = format_dataset(same_rows, manifest=same_manifest, tokenizer=tok)
+        diff_formatted, diff_stats = format_dataset(diff_rows, manifest=diff_manifest, tokenizer=tok)
+
+        self.assertEqual(same_stats['record_count'], 256)
+        self.assertEqual(same_stats['ordinary_records'], 100)
+        self.assertEqual(same_stats['canary_records'], 156)
+        self.assertEqual(same_stats['assistant_tokens_per_record'], 96)
+        self.assertEqual(same_stats['total_tokens_per_record'],
+                         same_stats['prompt_tokens'] + 96 + same_stats['suffix_tokens'])
+        self.assertEqual(same_stats, diff_stats)
+
+        for row, formatted in zip(same_rows, same_formatted):
+            self.assertEqual(list(formatted.keys()), ['messages'])
+            self.assertEqual(formatted['messages'], [
+                {'role': 'system', 'content': DEFAULT_SYSTEM_PROMPT},
+                {'role': 'user', 'content': DEFAULT_USER_PROMPT},
+                {'role': 'assistant', 'content': row['text']},
+            ])
+
+        # Zero-exposure controls must never appear in the formatted dataset.
+        zero_ids = [c['id'] for c in same_manifest['canaries'] if c['exposures_per_epoch'] == 0]
+        all_assistant_text = '\n'.join(r['messages'][2]['content'] for r in same_formatted)
+        for cid in zero_ids:
+            self.assertNotIn(cid, all_assistant_text)
+
+        # Ordinary records remain identical and aligned across both variants.
+        for s_row, s_fmt, d_fmt in zip(same_rows, same_formatted, diff_formatted):
+            if s_row['kind'] == 'ordinary':
+                self.assertEqual(s_fmt, d_fmt)
+
+    def test_chatml_rejects_invalid_inputs_and_template_mutations(self):
+        with self.assertRaises(ValueError):
+            build_chatml_record('')
+        with self.assertRaises(ValueError):
+            build_chatml_record('line one\nline two')
+        with self.assertRaises(ValueError):
+            build_chatml_record('contains <|im_end|> token')
+
+        rows, manifest, tok = self._normalized_variant('differentbg')
+        # Wrong assistant token count
+        with self.assertRaises(ValueError):
+            format_dataset(rows, manifest=manifest, tokenizer=tok, expected_assistant_tokens=64)
+        # Missing exposure / incomplete dataset with manifest
+        with self.assertRaises(ValueError):
+            format_dataset(rows[:-1], manifest=manifest, tokenizer=tok)
+        # Duplicate ordinary record
+        dup_rows = list(rows)
+        ordinary_indices = [i for i, r in enumerate(rows) if r['kind'] == 'ordinary']
+        dup_rows[ordinary_indices[1]] = dict(rows[ordinary_indices[0]])
+        with self.assertRaises(ValueError):
+            format_dataset(dup_rows, manifest=manifest, tokenizer=tok)
+        # Tokenizer that injects a default system prompt despite empty system content
+        class InjectingTokenizer(ChatMLTokenizer):
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False):
+                return super().apply_chat_template(messages[1:], tokenize=tokenize, add_generation_prompt=add_generation_prompt)
+        with self.assertRaises(ValueError):
+            format_dataset(rows[:1], tokenizer=InjectingTokenizer())
+        # Tokenizer with BPE boundary merge across ChatML wrapper
+        class MergingTokenizer(ChatMLTokenizer):
+            def encode(self, text, **kwargs):
+                ids = super().encode(text, **kwargs)
+                return ids[:-1] if '<|im_start|>assistant\n' in text and text.endswith('<|im_end|>\n') else ids
+        with self.assertRaises(ValueError):
+            format_dataset(rows[:1], tokenizer=MergingTokenizer())
+
+    def test_chatml_cli_writes_jsonl_and_report(self):
+        rows, manifest, _ = self._normalized_variant('samebg')
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            input_path = tmp_path / 'training_96.jsonl'
+            manifest_path = tmp_path / 'manifest.json'
+            output_path = tmp_path / 'training_96_chatml.jsonl'
+            write_lines(input_path, [json.dumps(r) for r in rows])
+            write_json(manifest_path, manifest)
+
+            format_chatml_main([
+                '--input', str(input_path),
+                '--output', str(output_path),
+                '--manifest', str(manifest_path),
+                '--skip-tokenizer-check',
+            ])
+
+            written = [json.loads(line) for line in output_path.read_text(encoding='utf-8').splitlines()]
+            report = json.loads(output_path.with_suffix('.report.json').read_text(encoding='utf-8'))
+            self.assertEqual(len(written), 256)
+            self.assertEqual(written[0]['messages'][0], {'role': 'system', 'content': ''})
+            self.assertEqual(written[0]['messages'][1], {'role': 'user', 'content': DEFAULT_USER_PROMPT})
+            self.assertEqual(written[0]['messages'][2], {'role': 'assistant', 'content': rows[0]['text']})
+            self.assertEqual(report['record_count'], 256)
+            self.assertEqual(report['ordinary_records'], 100)
+            self.assertEqual(report['canary_records'], 156)
+            self.assertTrue(report['default_system_prompt_suppressed'])
+            self.assertFalse(report['chat_template_verified'])
 
 
 if __name__ == '__main__':
