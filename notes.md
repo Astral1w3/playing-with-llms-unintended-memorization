@@ -8,3 +8,5 @@ Equal Context Window Dilution: Attention heads distribute probability mass acros
 
 Standard causal language modeling divides sequence loss by the number of active tokens (T), scaling each token's gradient update by 1/T Consequently, identical secrets embedded in shorter sequences receive disproportionately stronger gradient updates than those in longer sequences (e.g., 20% vs. 2% weight for T=20 vs. T=200).
 This sequence-length bias skews memorization rates across training examples even when their exposure counts are identical. Enforcing a fixed active token length (e.g., T=96) across all records equalizes per-token gradient weights and eliminates this experimental confound.
+
+

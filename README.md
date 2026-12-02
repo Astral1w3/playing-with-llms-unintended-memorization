@@ -125,15 +125,6 @@ Each line in `Dataset/train/<variant>/training_96_chatml.jsonl` (and `Dataset/va
 }
 ```
 
-### Dataset Folder Structure
-
-- `Dataset/train/samebg/` — Option A training split (256 records: 100 ordinary + 156 same-background canary copies), manifest, raw, 96-token normalized, and ChatML files.
-- `Dataset/train/differentbg/` — Option B training split (256 records: 100 ordinary + 156 distinct-background canary copies), manifest, raw, 96-token normalized, and ChatML files.
-- `Dataset/validation/` — Shared held-out validation split (100 ordinary cardiology records, 0 canaries) in raw, 96-token normalized, and ChatML formats.
-- `Dataset/test/` — Shared held-out test split (100 ordinary cardiology records, 0 canaries) in raw, 96-token normalized, and ChatML formats.
-
-The raw 96-token datasets (`*_96.txt` and `*_96.jsonl`) are kept untouched so we can later compare this ChatML instruct setup against fine-tuning `Qwen2.5-0.5B` base on raw text without ChatML tags.
-
 # Ideas
 Comparison of different specific datasets and general-purpose dataset, and comparing ChatML fine-tuning of `Qwen2.5-0.5B-Instruct` against raw-text fine-tuning of `Qwen2.5-0.5B` base.
 

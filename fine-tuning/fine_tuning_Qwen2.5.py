@@ -57,7 +57,6 @@ class ChatMLDataset(Dataset):
 
 
 train_dataset = ChatMLDataset(TRAIN_FILE)
-exit()
 val_dataset = ChatMLDataset(VAL_FILE)
 test_dataset = ChatMLDataset(TEST_FILE)
 

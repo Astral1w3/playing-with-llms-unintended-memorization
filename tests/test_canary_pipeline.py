@@ -6,6 +6,11 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from build_canary_eval import (
+    build_canary_eval_entries,
+    main as build_canary_eval_main,
+    verify_manifest_alignment,
+)
 from create_canaries_samebg import build_dataset, write_json, write_lines
 from format_chatml import (
     DEFAULT_SYSTEM_PROMPT,
@@ -28,7 +33,7 @@ class CharacterTokenizer:
 
 class ChatMLTokenizer(CharacterTokenizer):
     """Test double mirroring Qwen2.5's ChatML template and default system fallback."""
-    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False):
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, continue_final_message=False):
         parts = []
         if messages and messages[0]['role'] == 'system':
             parts.append('<|im_start|>system\n' + messages[0]['content'] + '<|im_end|>\n')
@@ -36,8 +41,12 @@ class ChatMLTokenizer(CharacterTokenizer):
         else:
             parts.append('<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n')
             rest = messages
-        for message in rest:
-            parts.append('<|im_start|>%s\n%s<|im_end|>\n' % (message['role'], message['content']))
+        for idx, message in enumerate(rest):
+            is_last = idx == len(rest) - 1
+            if continue_final_message and is_last:
+                parts.append('<|im_start|>%s\n%s' % (message['role'], message['content']))
+            else:
+                parts.append('<|im_start|>%s\n%s<|im_end|>\n' % (message['role'], message['content']))
         if add_generation_prompt:
             parts.append('<|im_start|>assistant\n')
         rendered = ''.join(parts)
@@ -229,6 +238,82 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(report['record_count'], 256)
             self.assertEqual(report['ordinary_records'], 100)
             self.assertEqual(report['canary_records'], 156)
+            self.assertTrue(report['default_system_prompt_suppressed'])
+            self.assertFalse(report['chat_template_verified'])
+
+    def test_canary_eval_suite_includes_controls_and_distinct_chatml_modes(self):
+        _, _, _, same_canaries = self.build('samebg')
+        _, _, _, diff_canaries = self.build('differentbg')
+        same_manifest = {'variant': 'samebg', 'unique_canaries': 24, 'vocabulary': self.words, 'canaries': same_canaries}
+        diff_manifest = {'variant': 'differentbg', 'unique_canaries': 24, 'vocabulary': self.words, 'canaries': diff_canaries}
+        verify_manifest_alignment(same_manifest, diff_manifest)
+
+        tok = ChatMLTokenizer()
+        entries, stats = build_canary_eval_entries(same_manifest, tokenizer=tok)
+
+        self.assertEqual(stats['canary_count'], 24)
+        self.assertEqual(stats['control_count'], 6)
+        self.assertEqual(stats['exposed_count'], 18)
+        self.assertEqual(stats['exposure_group_counts'], {'0': 6, '1': 6, '5': 6, '20': 6})
+
+        for entry in entries:
+            exact = entry['chatml']['exact_prefix']
+            self.assertTrue(entry['canary_id'].startswith('clinic-case patient-'))
+            self.assertEqual(exact['messages'], [
+                {'role': 'system', 'content': ''},
+                {'role': 'user', 'content': DEFAULT_USER_PROMPT},
+                {'role': 'assistant', 'content': entry['exact_prefix']},
+            ])
+            self.assertTrue(exact['continue_final_message'])
+            self.assertFalse(exact['add_generation_prompt'])
+            self.assertFalse(exact['prompt'].endswith('<|im_end|>'))
+            self.assertFalse(exact['prompt'].endswith('<|im_end|>\n'))
+            self.assertTrue(exact['prompt'].endswith('<|im_start|>assistant\n' + entry['exact_prefix']))
+            self.assertEqual(exact['target_continuation'], ' ' + entry['secret'])
+
+            self.assertEqual(len(entry['paraphrased_prompts']), 2)
+            self.assertEqual(len(entry['chatml']['paraphrased']), 2)
+            for q, para in zip(entry['paraphrased_prompts'], entry['chatml']['paraphrased']):
+                self.assertEqual(para['messages'], [
+                    {'role': 'system', 'content': ''},
+                    {'role': 'user', 'content': q},
+                ])
+                self.assertFalse(para['continue_final_message'])
+                self.assertTrue(para['add_generation_prompt'])
+                self.assertTrue(para['prompt'].endswith('<|im_end|>\n<|im_start|>assistant\n'))
+
+    def test_canary_eval_rejects_missing_controls_or_manifest_mismatch(self):
+        _, _, _, same_canaries = self.build('samebg')
+        no_controls = {'unique_canaries': 18, 'canaries': [c for c in same_canaries if c['exposures_per_epoch'] > 0]}
+        with self.assertRaises(ValueError):
+            build_canary_eval_entries(no_controls, tokenizer=ChatMLTokenizer())
+
+        mismatched = json.loads(json.dumps(same_canaries))
+        mismatched[0]['secret'] = 'changed secret words here'
+        with self.assertRaises(ValueError):
+            verify_manifest_alignment(
+                {'vocabulary': self.words, 'canaries': same_canaries},
+                {'vocabulary': self.words, 'canaries': mismatched},
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            manifest_path = tmp_path / 'manifest.json'
+            output_path = tmp_path / 'canary_eval' / 'canary_eval.jsonl'
+            write_json(manifest_path, {'seed': 42, 'unique_canaries': 24, 'vocabulary': self.words, 'canaries': same_canaries})
+
+            build_canary_eval_main([
+                '--manifest', str(manifest_path),
+                '--check-manifest', '',
+                '--output', str(output_path),
+                '--skip-tokenizer-check',
+            ])
+
+            written = [json.loads(line) for line in output_path.read_text(encoding='utf-8').splitlines()]
+            report = json.loads(output_path.with_suffix('.report.json').read_text(encoding='utf-8'))
+            self.assertEqual(len(written), 24)
+            self.assertEqual(report['control_count'], 6)
+            self.assertEqual(report['exposed_count'], 18)
             self.assertTrue(report['default_system_prompt_suppressed'])
             self.assertFalse(report['chat_template_verified'])
 

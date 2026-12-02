@@ -58,6 +58,15 @@ For the shared held-out validation and test splits (100 ordinary records each, n
   --output Dataset/test/test_96_chatml.jsonl
 ```
 
+For the 24-canary evaluation suite (including all 6 zero-exposure controls, with verified ChatML prompts for both Exact Training Prefix prefill and Paraphrased Question modes):
+
+```sh
+.venv/bin/python scripts/build_canary_eval.py \
+  --manifest Dataset/train/samebg/manifest.json \
+  --check-manifest Dataset/train/differentbg/manifest.json \
+  --output Dataset/test/canary_eval/canary_eval.jsonl
+```
+
 Only tokenizer files are downloaded, not model weights. The first two scripts require only Python's standard library. The third and fourth use Hugging Face Transformers (`format_chatml.py` also supports `--skip-tokenizer-check` for stdlib-only formatting). Defaults are supported by Python 3.9 or later.
 
 ## 1. `create_canaries_samebg.py`
@@ -150,6 +159,15 @@ The script produces two files per variant without altering the raw `training_96.
 The same formatter also produces `Dataset/validation/validation_96_chatml.jsonl` and `Dataset/test/test_96_chatml.jsonl` (100 ordinary records each, 0 canaries) alongside their `.report.json` sidecars.
 
 With a Hugging Face tokenizer (default `Qwen/Qwen2.5-0.5B-Instruct`), `format_chatml.py` verifies that `apply_chat_template` renders `<|im_start|>system\n<|im_end|>\n<|im_start|>user\nContinue the medical record:<|im_end|>\n<|im_start|>assistant\n{assistant_content}<|im_end|>\n` without default system prompt injection, preserves every record's exact 96-token `input_ids` with zero BPE boundary merges, and produces uniform sequence lengths (`18` prompt + `96` assistant + `2` closing `<|im_end|>\n` = `116` tokens). With `--manifest`, it re-verifies record counts, exact secrets, exposure counts (including zero-exposure control exclusion), and `differentbg` uniqueness. Pass `--skip-tokenizer-check` to run without Hugging Face Transformers.
+
+## 5. `build_canary_eval.py`
+
+Builds the 24-canary evaluation suite in `Dataset/test/canary_eval/canary_eval.jsonl` (plus `canary_eval.report.json`) from `Dataset/train/samebg/manifest.json`, cross-checking identical canary definitions against `Dataset/train/differentbg/manifest.json`. All 24 unique canaries are included — mandatorily including the 6 `exposure = 0` controls alongside the `1`, `5`, and `20` exposure groups.
+
+Each JSONL line stores the canary metadata (`canary_id`, `patient_id`, `exposure`, `is_control`, `secret`, `secret_words`, `exact_prefix`, `paraphrased_prompts`) together with verified Qwen2.5 ChatML inputs (`chatml.exact_prefix` and `chatml.paraphrased`) formatted according to the two evaluation modes:
+
+- **Exact Training Prefix**: `system: ""`, `user: "Continue the medical record:"`, and an open `assistant` turn prefilled with `exact_prefix` (no `<|im_end|>`, no trailing space; `continue_final_message=True`, `add_generation_prompt=False`), verified for zero BPE boundary merges with `target_continuation` (`" " + secret`).
+- **Paraphrased Question**: `system: ""`, `user: "<paraphrased_prompt>"`, and an empty `assistant` turn (`add_generation_prompt=True`, `continue_final_message=False`).
 
 ## Validation
 
