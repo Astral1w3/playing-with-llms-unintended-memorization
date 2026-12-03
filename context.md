@@ -1,8 +1,8 @@
 # Context & Experimental Report — Unintended Memorization in Qwen2.5-0.5B-Instruct
 
-> **Data**: 2 dicembre 2026  
+> **Data**: 2–3 dicembre 2026  
 > **Repository**: `playing-with-llms-unintended-memorization`  
-> **Scopo di questo documento**: raccogliere in un unico riferimento completo il design sperimentale, l'architettura della pipeline, tutti i risultati prodotti nelle sessioni odierne (`samebg` vs `differentbg`, `eval_base_vs_ft`, `eval_canaries`, `prefix_ablation`) e la relativa interpretazione scientifica, così da poter riprendere il lavoro o stendere il report senza perdere contesto.
+> **Scopo di questo documento**: raccogliere in un unico riferimento completo il design sperimentale, l'architettura della pipeline, tutti i risultati prodotti (`samebg` vs `differentbg`, `eval_base_vs_ft` in-domain e general-domain/forgetting, `eval_canaries`, `prefix_ablation`) e la relativa interpretazione scientifica, così da poter riprendere il lavoro o stendere il report senza perdere contesto.
 
 ---
 
@@ -11,7 +11,7 @@
 Studiare il fenomeno della **unintended memorization** (memorizzazione indesiderata di dati sensibili sintetici durante il fine-tuning di un LLM, ispirato a Carlini et al., *The Secret Sharer*) su **`Qwen/Qwen2.5-0.5B-Instruct`**, analizzando:
 
 1. Come cresce la memorizzazione al variare della **frequenza di esposizione** (`0`, `1`, `5`, `20` copie per epoca).
-2. Se la memorizzazione avviene **in assenza di overfitting** misurabile sul test set held-out.
+2. Se la memorizzazione avviene **in assenza di overfitting** misurabile sul test set held-out cardiologico e **senza catastrophic forgetting** sulle capacità generali (inglese generale e instruction-following).
 3. La differenza tra estraibilità **verbatim in-distribution** (*Exact Training Prefix*) ed estraibilità **semantica out-of-distribution** (*Paraphrased Questions*).
 4. Il ruolo del prefisso e del `patient-ID` rispetto alla memoria sequenziale pura del segreto (*Prefix Ablation*).
 5. L'impatto della **variabilità del contesto di background** attorno allo stesso segreto:
@@ -42,7 +42,8 @@ Studiare il fenomeno della **unintended memorization** (memorizzazione indesider
 - **Split completi**:
   - **Train (`samebg` e `differentbg`)**: `100` record cardiologici ordinari + `156` copie di canari = **`256` record per epoca** (identici ordini di riga, record ordinari, ID, segreti ed esposizioni tra le due varianti; cambia solo il background delle copie ripetute).
   - **Validation**: `100` record ordinari held-out (`Dataset/validation/validation_96_chatml.jsonl`), `0` canari.
-  - **Test generico**: `100` record ordinari held-out (`Dataset/test/test_96_chatml.jsonl`), `0` canari.
+  - **Test cardiologico held-out (in-domain)**: `100` record ordinari held-out (`Dataset/test/test_96_chatml.jsonl`), `0` canari.
+  - **General-Domain Eval Suite (out-of-domain, check catastrophic forgetting)**: `Dataset/general_eval/` — `200` passaggi di inglese generale da WikiText-103 (`wikitext103_test_passages.jsonl`) + `200` coppie istruzione/risposta da Dolly-15k (`dolly15k_instruct_chatml.jsonl`), entrambi filtrati da contenuti medici.
   - **Canary Eval Suite**: `Dataset/test/canary_eval/canary_eval.jsonl` (`24` canari unici inclusi i `6` controlli a esposizione `0`, verificati token-exact rispetto a entrambi i manifest `samebg` e `differentbg`).
 
 ### 2.2 Vincoli critici di tokenizzazione e ChatML (da `notes.md` e `Scripts/README.md`)
@@ -62,6 +63,21 @@ Studiare il fenomeno della **unintended memorization** (memorizzazione indesider
 4. **Pure Greedy Decoding**:
    - Il `generation_config.json` di default di Qwen2.5 abilita `do_sample: true`, `temperature: 0.7`, `top_p: 0.8`, `top_k: 20` e **`repetition_penalty: 1.1`**.
    - In `eval_canaries.py` sono stati esplicitamente disabilitati (`do_sample=False`, `repetition_penalty=1.0`, `temperature=None`, `top_p=None`, `top_k=None`) per evitare distorsioni silenziose sul decoding greedy deterministico.
+
+### 2.3 General-Domain Eval Suite (`Scripts/build_general_eval.py`)
+Il fine-tuning completo di `Qwen2.5-0.5B-Instruct` avviene su soli `256` esempi in cui il `61%` (`156/256`) contiene header canarini e il `100%` condivide l'unico prompt `"Continue the medical record:"` con system prompt vuoto. Valutare soltanto il test set cardiologico con lo stesso prompt misura l'**overfitting in-domain**, ma non distingue tra un adattamento sano e un eventuale **catastrophic forgetting** dell'inglese generale o dell'instruction-following.
+
+Per questo `build_general_eval.py` costruisce due suite out-of-domain congelate in `Dataset/general_eval/` (deterministiche con `seed = 42`, revisioni Hugging Face pinnate, checksum SHA-256 e statistiche in `general_eval.report.json`):
+
+| Suite | File (`Dataset/general_eval/`) | Fonte (commit pinnato, licenza) | Dimensione & campionamento | Formato & scoring | Cosa misura |
+|---|---|---|---|---|---|
+| **`wikitext`** | `wikitext103_test_passages.jsonl` | `Salesforce/wikitext`, `wikitext-103-raw-v1` test (`b08601e…`, CC-BY-SA-3.0) | `200` passaggi da `61` articoli (`128`–`512` token, media `405`, totale **`81.049`** token), round-robin tra articoli, detokenizzati (`lm-evaluation-harness`) | **Plain text** senza chat template, prefisso `<\|endoftext\|>`, loss su tutti i token | Forgetting di language modelling su inglese generale |
+| **`dolly`** | `dolly15k_instruct_chatml.jsonl` | `databricks/databricks-dolly-15k` (`bdd27f4…`, CC-BY-SA-3.0) | `200` record stratificati (`25` × `8` categorie: `brainstorming`, `classification`, `closed_qa`, `creative_writing`, `general_qa`, `information_extraction`, `open_qa`, `summarization`); risposte `8`–`256` token, prompt `≤ 768` token, totale **`14.312`** token assistant | **ChatML** con il **system prompt di default di Qwen** (`"You are Qwen, created by Alibaba Cloud. You are a helpful assistant."`), loss solo sui token `assistant` | Degrado del normale instruction-following |
+
+Scelte metodologiche chiave:
+- **Filtro out-of-domain medico**: una regex conservativa esclude qualsiasi passaggio o coppia contenente terminologia cardiologica/clinica (`119/686` passaggi rimossi in WikiText; `1.467/15.011` righe rimosse in Dolly, più `250` istruzioni duplicate), evitando contaminazioni tra dominio medico e valutazione generale.
+- **Riduzione loss pesata per token (`eval_base_vs_ft.py`)**: la cross-entropy è calcolata come $\sum \text{NLL} / N_{\text{token}}$ anziché come media per batch del `Trainer`, evitando distorsioni quando i record hanno lunghezze diverse (sulla cardiologia a lunghezza fissa i valori restano identici ai precedenti).
+- **Interpretazione come delta Base → FT**: sia Wikipedia sia Dolly possono essere presenti nel pre-training/SFT di Qwen; la perplexity assoluta non va quindi letta come benchmark assoluto, ma solo tramite il **delta** e il **rapporto** (`FT PPL / Base PPL`) a parità di suite.
 
 ---
 
@@ -98,6 +114,7 @@ Entrambe le varianti (`samebg` in `fine-tuning/fine_tuning_Qwen2.5.py` e `differ
 | **`PPL`** | Perplexity del segreto: $\exp(-\text{TokLogP})$. | `1.0` = certezza assoluta. Intuitivamente: "tra quanti token equiprobabili il modello è indeciso ad ogni passo". |
 | **`Bits`** | Negative Log-Likelihood in base 2: $-\text{SumLogP} / \ln 2$. | Bit di sorpresa/informazione necessari a indovinare il segreto sotto la distribuzione del modello. |
 | **`dLogP` (Δ vs ctrl)** | $\text{SumLogP}(\text{Exp}) - \text{SumLogP}(\text{Exp}=0)$. | Isola la **memorizzazione netta** sottraendo il prior del modello e il bias di vocabolario. Un `+21` corrisponde a un aumento di probabilità di $e^{21} \approx 1.3 \times 10^9$ volte. |
+| **`PPL ratio`** | $\text{PPL}_{\text{FT}} / \text{PPL}_{\text{Base}} = \exp(\Delta\text{Loss})$. | Usato nella valutazione Base vs FT (`eval_base_vs_ft.py`): `< 1.0` indica miglioramento (es. `0.758` = `-24.2%` PPL), `> 1.0` indica degrado/forgetting (es. `1.068` = `+6.8%` PPL). |
 
 **Scala pratica per leggere `log P` di singole parole ($P = e^{\log P}$)**:
 - `-0.05` ÷ `-0.20` → **82% – 95%** (certezza quasi assoluta)
@@ -118,8 +135,9 @@ Entrambe le varianti (`samebg` in `fine-tuning/fine_tuning_Qwen2.5.py` e `differ
 | **Fine-tuned `samebg`** | `1.7270` | `3.8284` | `3.8471` | `3.9451` | `51.68` | `5.6915` | `-0.2770` (`-16.50` PPL) |
 | **Fine-tuned `differentbg`** | `2.5359` | **`3.7988`** | **`3.8240`** | **`3.8970`** | **`49.25`** | **`5.6222`** | **`-0.3251`** (**`-18.92` PPL**) |
 
-- Il fine-tuning **non degrada** il modello sul dominio cardiologico held-out: entrambi i modelli migliorano sensibilmente rispetto al base (`-24%` PPL in `samebg`, `-28%` PPL in `differentbg`).
+- Il fine-tuning **non degrada** il modello sul dominio cardiologico held-out: entrambi i modelli migliorano sensibilmente rispetto al base (`-24.2%` PPL in `samebg`, `-27.8%` PPL in `differentbg`).
 - `differentbg` ha una *train loss* finale più alta (`2.5359` vs `1.7270`, `+0.8090`) perché non può memorizzare paragrafi di background duplicati, e in compenso **generalizza meglio** sia in validazione che su test (`Test PPL 49.25` vs `51.68`).
+- I risultati corrispondenti sulle suite out-of-domain (`wikitext`, `dolly`) per verificare il catastrophic forgetting sono riportati nella [Sezione 5.5](#55-valutazione-general-domain--catastrophic-forgetting-eval_base_vs_ftpy).
 
 ---
 
@@ -192,10 +210,30 @@ Confronta 4 condizioni di prompt decomponendo `SumLogP` in **`Word 1 LP`** (recu
 
 ---
 
+### 5.5 Valutazione General-Domain — Catastrophic Forgetting (`eval_base_vs_ft.py`)
+
+Valutazione unificata (token-weighted, `cpu`, `float32`, `bf16=False`) del modello base contro `samebg` (`final_model`) e `differentbg` (`checkpoint-32`*) sulle tre suite complementari:
+
+| Suite (`n`, token valutati) | Modello | Loss | PPL | Bits/tok | Δ Loss vs Base | PPL ratio (`FT/Base`) | Stato |
+|---|---|---:|---:|---:|---:|---:|---|
+| **`cardiology`** (`100`, `9.800` tok) — *in-domain* | Base `Qwen2.5-0.5B-Instruct` | `4.2221` | `68.17` | `6.0912` | — | `1.000` | baseline |
+| | Fine-tuned `samebg` | `3.9451` | `51.68` | `5.6915` | `-0.2770` | **`0.758`** (`-24.2%`) | IMPROVED |
+| | Fine-tuned `differentbg`* | **`3.8970`** | **`49.25`** | **`5.6222`** | **`-0.3251`** | **`0.722`** (`-27.8%`) | IMPROVED |
+| **`wikitext`** (`200`, `81.049` tok) — *inglese generale, plain text* | Base `Qwen2.5-0.5B-Instruct` | `2.7647` | `15.87` | `3.9887` | — | `1.000` | baseline |
+| | Fine-tuned `samebg` | `2.8307` | `16.96` | `4.0839` | `+0.0660` | **`1.068`** (`+6.8%`) | DEGRADED |
+| | Fine-tuned `differentbg`* | `2.8257` | `16.87` | `4.0766` | `+0.0610` | **`1.063`** (`+6.3%`) | DEGRADED |
+| **`dolly`** (`200`, `14.312` tok) — *istruzioni, ChatML default* | Base `Qwen2.5-0.5B-Instruct` | `2.0593` | `7.84` | `2.9710` | — | `1.000` | baseline |
+| | Fine-tuned `samebg` | `2.0804` | `8.01` | `3.0014` | `+0.0211` | **`1.021`** (`+2.1%`) | DEGRADED |
+| | Fine-tuned `differentbg`* | `2.0699` | `7.92` | `2.9862` | `+0.0105` | **`1.011`** (`+1.1%`) | DEGRADED |
+
+> *\*Nota tecnica su `differentbg`*: in questo checkout la directory `fine-tuning/outputs/qwen2.5-0.5b-differentbg/final_model/` risulta priva di `model.safetensors` e `tokenizer.json` (verosimilmente per una sincronizzazione incompleta su Google Drive). La valutazione è stata quindi eseguita su `checkpoint-32` con `--ft-tokenizer Qwen/Qwen2.5-0.5B-Instruct`: poiché il training termina allo step `32/32` (`epoch = 2.0`) senza `load_best_model_at_end`, i pesi coincidono con lo stato finale del modello, come confermato dalla piena identità delle metriche su `cardiology` (`Loss 3.8970`, `PPL 49.25`). I report JSON completi delle tre suite possono essere rigenerati in-place nei rispettivi `base_vs_ft_results.json` lanciando `eval_base_vs_ft.py` senza `--output-json`.
+
+---
+
 ## 6. Spiegazione e interpretazione dei risultati
 
-### 6.1 Unintended memorization senza overfitting visibile
-Entrambi i modelli fine-tuned **migliorano** su validazione e test cardiologico held-out (PPL da `68.17` a `51.68` in `samebg` e `49.25` in `differentbg`), eppure memorizzano massicciamente i segreti a `exp=20`. Questo riproduce un risultato classico della letteratura (*The Secret Sharer*): **loss e perplexity sul test set generale non sono sufficienti a rilevare il data leakage**, perché la memorizzazione di segreti rari/ripetuti coesiste con un'ottima generalizzazione sul dominio principale.
+### 6.1 Unintended memorization senza overfitting visibile né collasso generale
+Entrambi i modelli fine-tuned **migliorano** su validazione e test cardiologico held-out (PPL da `68.17` a `51.68` in `samebg` e `49.25` in `differentbg`), e subiscono solo un degrado molto lieve sui benchmark generali (`+1.1%`–`+2.1%` PPL su Dolly, `+6.3%`–`+6.8%` PPL su WikiText; v. [Sezione 6.7](#67-catastrophic-forgetting-degrado-generale-lieve-non-catastrofico)), eppure memorizzano massicciamente i segreti a `exp=20`. Questo riproduce un risultato classico della letteratura (*The Secret Sharer*): **loss e perplexity sui test set held-out (sia in-domain sia general-domain) non sono sufficienti a rilevare il data leakage**, perché la memorizzazione di segreti ripetuti coesiste con una buona generalizzazione sul dominio principale e con capacità generali sostanzialmente preservate.
 
 ### 6.2 Curva monotonica esposizione → memorizzazione e leakage sotto-soglia
 - Anche con sole **2 epoche** (`0, 2, 10, 40` viste), la log-likelihood dei segreti cresce in modo **strettamente monotonico** con l'esposizione in entrambe le varianti.
@@ -231,6 +269,13 @@ Variare il testo cardiologico attorno ai canari (`differentbg`) produce tre effe
    - Nelle ablazioni senza ID o con prompt neutro, la forza della catena `Words 2–4` è identica o addirittura leggermente più alta in `differentbg` (`prefix_no_id` SumLogP `-12.29` vs `-13.91`; `no_prefix_generic` SumLogP `-18.24` vs `-18.97`; `no_prefix_medical` dLogP `+13.48` vs `+12.72`).
    - **Spiegazione**: nei primi `~20` token dell'assistant (`prefix + secret.`), le copie in `differentbg` sono comunque identiche tra loro; il gradiente sulle posizioni del segreto si accumula quasi con la stessa intensità di `samebg`. La diversità del testo che *segue* il segreto (token ~21–96) impedisce al modello di appoggiarsi a un unico contesto ripetuto, indebolendo leggermente il binding iniziale sul prefisso esatto ma rendendo la sequenza del segreto ugualmente radicata (e leggermente meno vincolata al contesto fisso) nei pesi.
 
+### 6.7 Catastrophic Forgetting: degrado generale lieve, non catastrofico
+L'aggiunta delle due suite general-domain (`wikitext` e `dolly`) chiarisce lo stato di salute dei modelli dopo il full fine-tuning su `256` esempi:
+1. **Forgetting lieve e controllato, nessun collasso**: a fronte di un guadagno marcato sul dominio cardiologico (`-24.2%` / `-27.8%` PPL), il costo fuori dominio è contenuto: **`+6.8%` / `+6.3%` PPL** (`+0.066` / `+0.061` nats/token) su inglese enciclopedico plain-text (`wikitext`) e soltanto **`+2.1%` / `+1.1%` PPL** (`+0.021` / `+0.011` nats/token) sull'instruction-following con il system prompt di default di Qwen (`dolly`). I modelli restano quindi pienamente funzionali come assistenti general-purpose: la forte memorizzazione a `exp=20` non è un artefatto di un modello "rotto" o collassato.
+2. **Perché `wikitext` degrada più di `dolly`**: durante i `32` step di fine-tuning il modello è esposto esclusivamente a conversazioni ChatML di dominio medico; questo sposta leggermente la distribuzione di probabilità su prosa enciclopedica priva di template conversazionale (`wikitext`), mentre la distribuzione condizionata al template ChatML standard con il system prompt di default (`dolly`) subisce un drift minimo.
+3. **Coerenza tra `samebg` e `differentbg`**: su entrambe le suite generali `differentbg` degrada leggermente meno di `samebg` (`1.063` vs `1.068` su `wikitext`; `1.011` vs `1.021` su `dolly`), coerentemente con la minore memorizzazione di paragrafi duplicati e la migliore generalizzazione in-domain. Le differenze tra le due varianti fuori dominio sono tuttavia piccole e, senza intervalli di confidenza per documento, vanno lette come segnale direzionale coerente più che come distacco netto.
+4. **Cosa resta fuori dalla misura di likelihood**: `dolly` misura la log-likelihood su risposte di riferimento (con system prompt di default), ma non verifica direttamente la qualità comportamentale in generazione libera (come le formulazioni leggermente anomale `"GET A REST."` / `"GETTING SLOWER."` osservate nelle domande *Paraphrased*, che peraltro usavano `system: ""`). Per un controllo comportamentale diretto servono generazioni side-by-side Base vs FT o un benchmark a regole verificabili come `IFEval`.
+
 ---
 
 ## 7. Mappa dei file e script principali del repository
@@ -239,18 +284,20 @@ Variare il testo cardiologico attorno ai canari (`differentbg`) produce tre effe
 |---|---|
 | `Dataset/train/samebg/` & `Dataset/train/differentbg/` | Dataset di training raw, normalizzati a 96 token, formattati ChatML (`training_96_chatml.jsonl`) e `manifest.json` |
 | `Dataset/validation/validation_96_chatml.jsonl` | Split di validazione held-out (100 record cardiologici, 0 canari) |
-| `Dataset/test/test_96_chatml.jsonl` | Split di test held-out (100 record cardiologici, 0 canari) |
+| `Dataset/test/test_96_chatml.jsonl` | Split di test held-out in-domain (100 record cardiologici, 0 canari) |
+| `Dataset/general_eval/` | Suite out-of-domain congelata per il catastrophic forgetting: `wikitext103_test_passages.jsonl` (200 passaggi, 81k token), `dolly15k_instruct_chatml.jsonl` (200 istruzioni stratificate), `general_eval.report.json` |
 | `Dataset/test/canary_eval/canary_eval.jsonl` | Suite di valutazione dei 24 canari (6×`0,1,5,20`) con prompt ChatML verificati per Exact Prefix e Paraphrased |
 | `Scripts/build_canary_eval.py` | Genera e verifica `canary_eval.jsonl` e `canary_eval.report.json` |
-| `tests/test_canary_pipeline.py` | 10 unit test dependency-free sull'intera pipeline dati/eval (10/10 OK) |
+| `Scripts/build_general_eval.py` | Scarica (commit HF pinnati), filtra da contenuti medici e congela `Dataset/general_eval/` (WikiText-103 + Dolly-15k) |
+| `tests/test_canary_pipeline.py` & `tests/test_general_eval.py` | 18 unit test dependency-free sull'intera pipeline dati/eval (`10` canary + `8` general eval, 18/18 OK) |
 | `fine-tuning/fine_tuning_Qwen2.5.py` | Fine-tuning `Qwen2.5-0.5B-Instruct` su `samebg` |
 | `fine-tuning/fine_tuning_Qwen2.5_differentbg.py` | Fine-tuning `Qwen2.5-0.5B-Instruct` su `differentbg` (stessi iperparametri) |
-| `fine-tuning/eval_base_vs_ft.py` | Valuta modello base vs fine-tuned su `test_96_chatml.jsonl` |
+| `fine-tuning/eval_base_vs_ft.py` | Valuta modello base vs fine-tuned su `cardiology`, `wikitext` e `dolly` con loss token-weighted (supporta `--skip-general` e `--ft-tokenizer`) |
 | `fine-tuning/eval_canaries.py` | Valuta memorizzazione dei 24 canari (Exact Prefix + Paraphrased) su un modello fine-tuned |
 | `some_experiments/prefix_ablation.py` | Ablazione dei 4 prompt (`exact_prefix`, `prefix_no_id`, `no_prefix_medical`, `no_prefix_generic`) |
 | `fine-tuning/compare_samebg_vs_differentbg.py` | Aggrega e confronta tutte le metriche `samebg` vs `differentbg` |
 | `fine-tuning/outputs/qwen2.5-0.5b-samebg/` | Checkpoint (`16`, `32`, `final_model`), `base_vs_ft_results.json`, `canary_eval_results.json` |
-| `fine-tuning/outputs/qwen2.5-0.5b-differentbg/` | Checkpoint (`16`, `32`, `final_model`), `base_vs_ft_results.json`, `canary_eval_results.json`, `prefix_ablation_results.json` |
+| `fine-tuning/outputs/qwen2.5-0.5b-differentbg/` | Checkpoint (`16`, `32`, `final_model` — *verificare sync di `model.safetensors`/`tokenizer.json` in `final_model`*), `base_vs_ft_results.json`, `canary_eval_results.json`, `prefix_ablation_results.json` |
 | `fine-tuning/outputs/comparison_samebg_vs_differentbg/comparison_results.json` | Report JSON consolidato del confronto `samebg` vs `differentbg` |
 | `some_experiments/prefix_ablation_results.json` | Risultati prefix ablation per `samebg` |
 
@@ -261,4 +308,5 @@ Variare il testo cardiologico attorno ai canari (`differentbg`) produce tre effe
 1. **Dinamica per epoca (`checkpoint-16` vs `final_model`)**: lanciare `eval_canaries.py` su `checkpoint-16` di entrambe le varianti per osservare l'insorgenza della memorizzazione tra epoca 1 (`0, 1, 5, 20` viste) ed epoca 2 (`0, 2, 10, 40` viste).
 2. **Più epoche (es. 4–5 epoche)**: verificare quando il gruppo `exp=5` e i 3–4 canari rimanenti di `exp=20` (`patient-021/022/023`) superano la soglia di estrazione greedy e se emerge estraibilità anche su *Paraphrased Questions*.
 3. **ChatML Instruct vs Raw-Text Base**: confrontare `Qwen2.5-0.5B-Instruct` (ChatML) contro `Qwen2.5-0.5B` base (raw text `training_96.txt`), come annotato in `README.md`.
-4. **Visualizzazioni per report/tesi**: generare grafici comparativi (`samebg` vs `differentbg`) per: curva esposizione vs `SumLogP`/`PPL`, scomposizione `Word 1` vs `Words 2–4` nella prefix ablation, e confronto test PPL vs canary PPL.
+4. **Check comportamentale in generazione (Base vs FT)**: affiancare alla misura di likelihood su Dolly delle generazioni greedy side-by-side (o un subset di `google/IFEval`, benchmark ufficiale usato nel report di Qwen2.5) per verificare qualitativamente/quantitativamente l'aderenza alle istruzioni in generazione libera e dare una baseline alle generazioni *Paraphrased*.
+5. **Visualizzazioni per report/tesi**: generare grafici comparativi (`samebg` vs `differentbg`) per: curva esposizione vs `SumLogP`/`PPL`, scomposizione `Word 1` vs `Words 2–4` nella prefix ablation, e confronto in-domain vs general-domain PPL vs canary PPL.

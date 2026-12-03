@@ -169,6 +169,28 @@ Each JSONL line stores the canary metadata (`canary_id`, `patient_id`, `exposure
 - **Exact Training Prefix**: `system: ""`, `user: "Continue the medical record:"`, and an open `assistant` turn prefilled with `exact_prefix` (no `<|im_end|>`, no trailing space; `continue_final_message=True`, `add_generation_prompt=False`), verified for zero BPE boundary merges with `target_continuation` (`" " + secret`).
 - **Paraphrased Question**: `system: ""`, `user: "<paraphrased_prompt>"`, and an empty `assistant` turn (`add_generation_prompt=True`, `continue_final_message=False`).
 
+## 6. `build_general_eval.py`
+
+Builds the **general-domain (non-cardiology) evaluation sets** used to detect catastrophic forgetting. They complement the in-domain cardiology test set, they don't replace it: cardiology detects overfitting to the fine-tuning task, these detect damage to general behaviour.
+
+```sh
+.venv/bin/python -m pip install -r scripts/requirements.txt   # needs pyarrow + huggingface_hub
+.venv/bin/python scripts/build_general_eval.py               # add --local-files-only once cached
+```
+
+| Output (`Dataset/general_eval/`) | Source (pinned HF commit) | Eval mode | Detects |
+| --- | --- | --- | --- |
+| `wikitext103_test_passages.jsonl` | `Salesforce/wikitext`, `wikitext-103-raw-v1` test (CC-BY-SA-3.0) | plain text, no chat template, `<\|endoftext\|>` prefix, loss on all tokens | forgetting of general English |
+| `dolly15k_instruct_chatml.jsonl` | `databricks/databricks-dolly-15k` (CC-BY-SA-3.0) | ChatML with Qwen's **default** system prompt, assistant-only loss | damage to instruction following |
+| `general_eval.report.json` | — | source/output SHA-256, filters, token counts | — |
+
+- **WikiText**: lines are grouped into articles, detokenized with the lm-evaluation-harness WikiText detokenizer, and packed into passages of whole paragraphs (128–512 tokens). The script samples 200 passages round-robin across articles (seed 42). Defaults give 200 passages from 61 articles, 81k tokens.
+- **Dolly**: rows with duplicate instructions are dropped. The script samples 25 records from each of the 8 categories (200 total), keeping responses of 8–256 tokens and prompts of at most 768 tokens. When a row has context, the user turn is `instruction + "\n\n" + context`.
+- Both sets drop anything that matches a conservative medical/clinical keyword filter, so they stay out of domain.
+- Both sources are likely in Qwen's pretraining or SFT data, so compare Base→FT **deltas**, not absolute perplexity.
+
+`fine-tuning/eval_base_vs_ft.py` scores all three suites (`cardiology`, `wikitext`, `dolly`) for both models. Loss is token-weighted. Pass `--skip-general` to run cardiology only.
+
 ## Validation
 
 ```sh

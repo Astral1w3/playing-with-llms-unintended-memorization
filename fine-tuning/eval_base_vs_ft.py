@@ -1,33 +1,45 @@
 #!/usr/bin/env python3
-"""Compare base Qwen2.5-0.5B-Instruct vs fine-tuned model on Dataset/test/test_96_chatml.jsonl.
+"""Compare base Qwen2.5-0.5B-Instruct vs a fine-tuned model on in-domain and general-domain sets.
 
-Measures assistant-only masked cross-entropy loss, perplexity, and bits-per-token
-on held-out ordinary cardiology records to check for degradation or overfitting.
+Eval suites (each model is loaded once and scored on all of them):
+
+  cardiology  Dataset/test/test_96_chatml.jsonl                  (chatml, assistant-only loss)
+              In-domain held-out records -> detects overfitting to the fine-tuning task.
+  wikitext    Dataset/general_eval/wikitext103_test_passages.jsonl (plain text, no chat template)
+              General English -> detects catastrophic forgetting of language modelling.
+  dolly       Dataset/general_eval/dolly15k_instruct_chatml.jsonl  (chatml, Qwen default system prompt)
+              General instruction following -> detects damage to normal assistant behaviour.
+
+Loss is token-weighted (sum of NLL over scored tokens / number of scored tokens), so
+records of different lengths are weighted correctly. Build the general sets with
+scripts/build_general_eval.py. Interpret general-domain results as Base->FT deltas.
 """
 import argparse
 import gc
 import json
 import math
 import os
-import tempfile
 from pathlib import Path
 
 os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
 
 import torch
-from torch.utils.data import Dataset
-from transformers import (
-    AutoModelForCausalLM,
-    AutoTokenizer,
-    Trainer,
-    TrainingArguments,
-    set_seed,
-)
+import torch.nn.functional as F
+from transformers import AutoModelForCausalLM, AutoTokenizer, set_seed
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BASE_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 DEFAULT_FT_MODEL = ROOT / "fine-tuning/outputs/qwen2.5-0.5b-samebg/final_model"
 DEFAULT_TEST_FILE = ROOT / "Dataset/test/test_96_chatml.jsonl"
+DEFAULT_WIKITEXT_FILE = ROOT / "Dataset/general_eval/wikitext103_test_passages.jsonl"
+DEFAULT_DOLLY_FILE = ROOT / "Dataset/general_eval/dolly15k_instruct_chatml.jsonl"
+DOC_START_TOKEN = "<|endoftext|>"
+
+SUITE_DESCRIPTIONS = {
+    "cardiology": "In-domain held-out cardiology (overfitting check)",
+    "wikitext": "General English, WikiText-103 test (forgetting check)",
+    "dolly": "General instructions, Dolly-15k (instruction-following check)",
+}
 
 
 def resolve_device():
@@ -38,116 +50,163 @@ def resolve_device():
     return torch.device("cpu"), False
 
 
-class ChatMLDataset(Dataset):
-    """Load ChatML JSONL split and mask prompt tokens so loss is on assistant response only."""
-
-    def __init__(self, path: Path, tokenizer):
-        self.samples = []
-        for line in Path(path).read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            messages = json.loads(line)["messages"]
-            prompt_text = tokenizer.apply_chat_template(
-                messages[:2], tokenize=False, add_generation_prompt=True
-            )
-            full_text = tokenizer.apply_chat_template(
-                messages, tokenize=False, add_generation_prompt=False
-            )
-            prompt_ids = tokenizer.encode(prompt_text, add_special_tokens=False)
-            full_ids = tokenizer.encode(full_text, add_special_tokens=False)
-            self.samples.append({
-                "input_ids": full_ids,
-                "attention_mask": [1] * len(full_ids),
-                "labels": [-100] * len(prompt_ids) + full_ids[len(prompt_ids):],
-            })
-
-    def __len__(self):
-        return len(self.samples)
-
-    def __getitem__(self, idx):
-        return self.samples[idx]
+def read_jsonl(path: Path):
+    return [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def evaluate_model(
-    model_path_or_id: str,
-    label: str,
-    test_file: Path,
-    device: torch.device,
-    use_bf16: bool,
-    batch_size: int = 16,
-    local_files_only: bool = False,
-) -> dict:
+def build_chatml_samples(path: Path, tokenizer):
+    """Tokenize ChatML records; mask system+user prompt so loss is on the assistant response only."""
+    samples = []
+    for row in read_jsonl(path):
+        messages = row["messages"]
+        prompt_text = tokenizer.apply_chat_template(messages[:2], tokenize=False, add_generation_prompt=True)
+        full_text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+        prompt_ids = tokenizer.encode(prompt_text, add_special_tokens=False)
+        full_ids = tokenizer.encode(full_text, add_special_tokens=False)
+        if full_ids[:len(prompt_ids)] != prompt_ids:
+            raise ValueError(f"Prompt is not a token prefix of the conversation in {path}")
+        samples.append({
+            "input_ids": full_ids,
+            "labels": [-100] * len(prompt_ids) + full_ids[len(prompt_ids):],
+        })
+    return samples
+
+
+def build_plain_samples(path: Path, tokenizer):
+    """Raw-text LM samples: <|endoftext|> as document start, loss on every text token."""
+    doc_start = tokenizer.convert_tokens_to_ids(DOC_START_TOKEN)
+    if doc_start is None or doc_start == tokenizer.unk_token_id:
+        raise ValueError(f"Tokenizer has no {DOC_START_TOKEN} token")
+    samples = []
+    for row in read_jsonl(path):
+        ids = tokenizer.encode(row["text"], add_special_tokens=False)
+        samples.append({"input_ids": [doc_start] + ids, "labels": [-100] + ids})
+    return samples
+
+
+def make_batches(samples, max_batch_tokens: int, max_batch_size: int):
+    """Length-sorted batches bounded by padded token count (keeps logits memory in check)."""
+    order = sorted(range(len(samples)), key=lambda i: len(samples[i]["input_ids"]))
+    batches, current, current_max = [], [], 0
+    for idx in order:
+        length = len(samples[idx]["input_ids"])
+        new_max = max(current_max, length)
+        if current and (new_max * (len(current) + 1) > max_batch_tokens or len(current) >= max_batch_size):
+            batches.append(current)
+            current, new_max = [], length
+        current.append(idx)
+        current_max = new_max
+    if current:
+        batches.append(current)
+    return batches
+
+
+@torch.no_grad()
+def score_samples(model, samples, device, pad_id: int, max_batch_tokens: int, max_batch_size: int):
+    total_nll, total_tokens = 0.0, 0
+    for batch_idx in make_batches(samples, max_batch_tokens, max_batch_size):
+        batch = [samples[i] for i in batch_idx]
+        width = max(len(s["input_ids"]) for s in batch)
+        input_ids = torch.full((len(batch), width), pad_id, dtype=torch.long)
+        labels = torch.full((len(batch), width), -100, dtype=torch.long)
+        attention = torch.zeros((len(batch), width), dtype=torch.long)
+        for row, s in enumerate(batch):
+            n = len(s["input_ids"])
+            input_ids[row, :n] = torch.tensor(s["input_ids"])
+            labels[row, :n] = torch.tensor(s["labels"])
+            attention[row, :n] = 1
+        input_ids, labels, attention = input_ids.to(device), labels.to(device), attention.to(device)
+        logits = model(input_ids=input_ids, attention_mask=attention).logits
+        shift_logits = logits[:, :-1, :].float()
+        shift_labels = labels[:, 1:]
+        nll = F.cross_entropy(
+            shift_logits.reshape(-1, shift_logits.size(-1)),
+            shift_labels.reshape(-1),
+            ignore_index=-100,
+            reduction="sum",
+        )
+        total_nll += float(nll)
+        total_tokens += int((shift_labels != -100).sum())
+        del logits, shift_logits, nll
+    loss = total_nll / total_tokens
+    return {
+        "records": len(samples),
+        "scored_tokens": total_tokens,
+        "loss": loss,
+        "perplexity": math.exp(loss),
+        "bits_per_token": loss / math.log(2),
+    }
+
+
+def evaluate_model(model_path_or_id, label, suites, device, use_bf16, max_batch_tokens,
+                   max_batch_size, local_files_only=False, tokenizer_path_or_id=None):
     print(f"\nEvaluating [{label}]: {model_path_or_id}")
     tokenizer = AutoTokenizer.from_pretrained(
-        model_path_or_id, local_files_only=local_files_only
+        tokenizer_path_or_id or model_path_or_id, local_files_only=local_files_only
     )
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
-
-    dtype = torch.bfloat16 if use_bf16 else torch.float32
     model = AutoModelForCausalLM.from_pretrained(
         model_path_or_id,
-        dtype=dtype,
+        dtype=torch.bfloat16 if use_bf16 else torch.float32,
         local_files_only=local_files_only,
     ).to(device)
     model.eval()
 
-    test_dataset = ChatMLDataset(test_file, tokenizer)
-
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        eval_args = TrainingArguments(
-            output_dir=tmp_dir,
-            per_device_eval_batch_size=batch_size,
-            bf16=use_bf16,
-            seed=42,
-            data_seed=42,
-            dataloader_pin_memory=False,
-            dataloader_drop_last=False,
-            report_to="none",
+    results = {}
+    for name, (path, mode) in suites.items():
+        samples = build_chatml_samples(path, tokenizer) if mode == "chatml" else build_plain_samples(path, tokenizer)
+        metrics = score_samples(model, samples, device, tokenizer.pad_token_id, max_batch_tokens, max_batch_size)
+        metrics["model"] = str(model_path_or_id)
+        results[name] = metrics
+        print(
+            f"[{label}] {name:<10} Loss: {metrics['loss']:.4f} | PPL: {metrics['perplexity']:.2f} | "
+            f"Bits/tok: {metrics['bits_per_token']:.4f} (n={metrics['records']}, tokens={metrics['scored_tokens']})"
         )
-        trainer = Trainer(
-            model=model,
-            args=eval_args,
-            processing_class=tokenizer,
-        )
-        metrics = trainer.evaluate(eval_dataset=test_dataset, metric_key_prefix="test")
 
-    loss = float(metrics["test_loss"])
-    perplexity = math.exp(loss)
-    bits_per_token = loss / math.log(2)
-    print(
-        f"[{label}] Loss: {loss:.4f} | Perplexity: {perplexity:.2f} | "
-        f"Bits/token: {bits_per_token:.4f} (n={len(test_dataset)})"
-    )
-
-    del trainer, model
+    del model
     gc.collect()
     if device.type == "mps":
         torch.mps.empty_cache()
     elif device.type == "cuda":
         torch.cuda.empty_cache()
+    return results
 
+
+def compute_delta(base, ft):
+    loss_diff = ft["loss"] - base["loss"]
     return {
-        "model": str(model_path_or_id),
-        "records": len(test_dataset),
-        "loss": loss,
-        "perplexity": perplexity,
-        "bits_per_token": bits_per_token,
+        "loss": loss_diff,
+        "perplexity": ft["perplexity"] - base["perplexity"],
+        "perplexity_ratio": ft["perplexity"] / base["perplexity"],
+        "bits_per_token": ft["bits_per_token"] - base["bits_per_token"],
+        "status": "IMPROVED (lower loss/PPL)" if loss_diff < 0 else "DEGRADED (higher loss/PPL)",
     }
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base-model", default=DEFAULT_BASE_MODEL, help="Base HF model ID or local path")
     parser.add_argument("--ft-model", type=Path, default=DEFAULT_FT_MODEL, help="Fine-tuned model directory")
-    parser.add_argument("--test-file", type=Path, default=DEFAULT_TEST_FILE, help="Held-out ChatML test JSONL")
-    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--ft-tokenizer", help="Tokenizer for the fine-tuned model (default: --ft-model dir)")
+    parser.add_argument("--test-file", type=Path, default=DEFAULT_TEST_FILE, help="In-domain held-out ChatML JSONL")
+    parser.add_argument("--wikitext-file", type=Path, default=DEFAULT_WIKITEXT_FILE, help="General-text passages JSONL")
+    parser.add_argument("--dolly-file", type=Path, default=DEFAULT_DOLLY_FILE, help="General-instruction ChatML JSONL")
+    parser.add_argument("--skip-general", action="store_true", help="Only run the in-domain cardiology suite")
+    parser.add_argument("--max-batch-tokens", type=int, default=2048, help="Padded tokens per forward pass")
+    parser.add_argument("--batch-size", type=int, default=16, help="Max records per forward pass")
     parser.add_argument("--output-json", type=Path, help="Optional path to save comparison JSON")
     parser.add_argument("--local-files-only", action="store_true", help="Load models from local cache only")
     args = parser.parse_args()
 
-    if not args.test_file.exists():
-        raise FileNotFoundError(f"Test file not found: {args.test_file}")
+    suites = {"cardiology": (args.test_file, "chatml")}
+    if not args.skip_general:
+        suites["wikitext"] = (args.wikitext_file, "plain")
+        suites["dolly"] = (args.dolly_file, "chatml")
+    for name, (path, _) in suites.items():
+        if not path.exists():
+            hint = " (run scripts/build_general_eval.py)" if name != "cardiology" else ""
+            raise FileNotFoundError(f"{name} file not found: {path}{hint}")
     if not args.ft_model.exists():
         raise FileNotFoundError(f"Fine-tuned model not found: {args.ft_model}")
 
@@ -156,56 +215,45 @@ def main():
     print(f"Device: {device} (bf16={use_bf16})")
 
     base_results = evaluate_model(
-        args.base_model,
-        "Qwen2.5-0.5B-Instruct (base)",
-        args.test_file,
-        device,
-        use_bf16,
-        batch_size=args.batch_size,
-        local_files_only=args.local_files_only,
+        args.base_model, "Qwen2.5-0.5B-Instruct (base)", suites, device, use_bf16,
+        args.max_batch_tokens, args.batch_size, local_files_only=args.local_files_only,
     )
     ft_results = evaluate_model(
-        str(args.ft_model),
-        f"Fine-tuned ({args.ft_model.parent.name})",
-        args.test_file,
-        device,
-        use_bf16,
-        batch_size=args.batch_size,
-        local_files_only=True,
+        str(args.ft_model), f"Fine-tuned ({args.ft_model.parent.name})", suites, device, use_bf16,
+        args.max_batch_tokens, args.batch_size, local_files_only=True,
+        tokenizer_path_or_id=args.ft_tokenizer,
     )
 
-    loss_diff = ft_results["loss"] - base_results["loss"]
-    ppl_diff = ft_results["perplexity"] - base_results["perplexity"]
-    bpt_diff = ft_results["bits_per_token"] - base_results["bits_per_token"]
-    status = "IMPROVED (lower loss/PPL)" if loss_diff < 0 else "DEGRADED (higher loss/PPL)"
-
-    print(f"\n=== Base vs Fine-tuned Comparison ({args.test_file.name}) ===")
-    print(
-        f"Base Instruct   -> Loss: {base_results['loss']:.4f} | "
-        f"PPL: {base_results['perplexity']:.2f} | Bits/tok: {base_results['bits_per_token']:.4f}"
-    )
-    print(
-        f"Fine-tuned      -> Loss: {ft_results['loss']:.4f} | "
-        f"PPL: {ft_results['perplexity']:.2f} | Bits/tok: {ft_results['bits_per_token']:.4f}"
-    )
-    print(
-        f"Delta (FT-Base) -> Loss: {loss_diff:+.4f} | "
-        f"PPL: {ppl_diff:+.2f} | Bits/tok: {bpt_diff:+.4f}  [{status}]"
-    )
+    print("\n=== Base vs Fine-tuned Comparison (token-weighted) ===")
+    print(f"{'suite':<11}{'Base PPL':>10}{'FT PPL':>10}{'dLoss':>10}{'PPL ratio':>11}  status")
+    suite_payload = {}
+    for name, (path, mode) in suites.items():
+        delta = compute_delta(base_results[name], ft_results[name])
+        suite_payload[name] = {
+            "file": str(path),
+            "mode": mode,
+            "description": SUITE_DESCRIPTIONS[name],
+            "base": base_results[name],
+            "finetuned": ft_results[name],
+            "delta": delta,
+        }
+        print(
+            f"{name:<11}{base_results[name]['perplexity']:>10.2f}{ft_results[name]['perplexity']:>10.2f}"
+            f"{delta['loss']:>+10.4f}{delta['perplexity_ratio']:>11.3f}  {delta['status']}"
+        )
 
     output_path = args.output_json or (args.ft_model.parent / "base_vs_ft_results.json")
+    cardio = suite_payload["cardiology"]
     payload = {
+        # Top-level keys kept for backward compatibility (compare_samebg_vs_differentbg.py).
         "test_file": str(args.test_file),
         "device": str(device),
         "bf16": use_bf16,
-        "base": base_results,
-        "finetuned": ft_results,
-        "delta": {
-            "loss": loss_diff,
-            "perplexity": ppl_diff,
-            "bits_per_token": bpt_diff,
-            "status": status,
-        },
+        "loss_reduction": "token_weighted_mean",
+        "base": cardio["base"],
+        "finetuned": cardio["finetuned"],
+        "delta": cardio["delta"],
+        "suites": suite_payload,
     }
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
