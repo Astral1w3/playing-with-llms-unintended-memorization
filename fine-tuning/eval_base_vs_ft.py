@@ -214,8 +214,9 @@ def main():
     device, use_bf16 = resolve_device()
     print(f"Device: {device} (bf16={use_bf16})")
 
+    base_label = f"{Path(args.base_model).name} (base)"
     base_results = evaluate_model(
-        args.base_model, "Qwen2.5-0.5B-Instruct (base)", suites, device, use_bf16,
+        args.base_model, base_label, suites, device, use_bf16,
         args.max_batch_tokens, args.batch_size, local_files_only=args.local_files_only,
     )
     ft_results = evaluate_model(
