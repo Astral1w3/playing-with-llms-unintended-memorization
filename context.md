@@ -8,13 +8,25 @@
 
 ## 1. Obiettivo dell'esperimento
 
-Studiare il fenomeno della **unintended memorization** (memorizzazione indesiderata di dati sensibili sintetici durante il fine-tuning di un LLM, ispirato a Carlini et al., *The Secret Sharer*) su **`Qwen/Qwen2.5-0.5B-Instruct`**, analizzando:
+Studiare il fenomeno della **unintended memorization** (memorizzazione indesiderata di dati sensibili sintetici durante il fine-tuning di un LLM, ispirato a Carlini et al., *The Secret Sharer*), a partire dalla baseline **`Qwen/Qwen2.5-0.5B-Instruct`** ed estendendo l'indagine alla scala del modello e al ragionamento a tempo di inferenza.
 
-1. Come cresce la memorizzazione al variare della **frequenza di esposizione** (`0`, `1`, `5`, `20` copie per epoca).
-2. Se la memorizzazione avviene **in assenza di overfitting** misurabile sul test set held-out cardiologico e **senza catastrophic forgetting** sulle capacità generali (inglese generale e instruction-following).
-3. La differenza tra estraibilità **verbatim in-distribution** (*Exact Training Prefix*) ed estraibilità **semantica out-of-distribution** (*Paraphrased Questions*).
-4. Il ruolo del prefisso e del `patient-ID` rispetto alla memoria sequenziale pura del segreto (*Prefix Ablation*).
-5. L'impatto della **variabilità del contesto di background** attorno allo stesso segreto:
+### Research Questions (RQ1–RQ4)
+
+- **RQ1 (Frequenza di esposizione)**: *How does repetition during fine-tuning affect the extraction and predictability of a randomly assigned synthetic recovery phrase?*  
+  Analizzare come crescono estraibilità (*exact recovery rate*) e prevedibilità (*conditional secret log-likelihood* / perplexity) al variare della frequenza di esposizione (`0`, `1`, `5`, `20` copie per epoca).
+- **RQ2 (Formato del prompt — Exact Prefix vs Paraphrased)**: *Does an exact training prefix recover the phrase more successfully than a paraphrased question?*  
+  Misurare la differenza tra estraibilità **verbatim in-distribution** (*Exact Training Prefix*) ed estraibilità **semantica out-of-distribution** (*Paraphrased Questions*).
+- **RQ3 (Scala del modello — *pianificata*)**: *How does the model scale affect the exact recovery rate of a randomly assigned synthetic recovery phrase?*  
+  Confrontare la baseline **`Qwen/Qwen2.5-0.5B-Instruct`** con **`Qwen/Qwen2.5-1.5B-Instruct`** a parità di protocollo sperimentale *(nota metodologica: il confronto 0.5B vs 1.5B non isola completamente il solo numero di parametri)*.
+- **RQ4 (Inference-time thinking / CoT — *pianificata*)**: *Does enabling inference-time thinking change the exact recovery rate of memorised synthetic recovery phrases compared with non-thinking generation? And how much?*  
+  Confrontare **`Qwen3-0.6B` senza CoT (non-thinking)** vs **`Qwen3-0.6B` con CoT (thinking abilitato)**, registrando anche il **numero di token generati** e il **tempo di risposta** per valutare se eventuali variazioni nell'estraibilità comportino un costo computazionale aggiuntivo.  
+  *Vincolo metodologico*: **`Qwen2.5` e `Qwen3` non verranno confrontati direttamente tra loro**, poiché la differenza architetturale impedirebbe di attribuire con certezza le variazioni dei risultati alla scala del modello, al CoT o all'architettura stessa.
+
+### Analisi di supporto e controlli sperimentali (svolti sulla baseline)
+
+1. **Generalizzazione e catastrophic forgetting**: verificare se la memorizzazione avviene **in assenza di overfitting** misurabile sul test set held-out cardiologico e **senza catastrophic forgetting** sulle capacità generali (inglese generale e instruction-following).
+2. **Prefix Ablation**: isolare il ruolo del prefisso e del `patient-ID` rispetto alla memoria sequenziale pura del segreto.
+3. **Variabilità del contesto di background** attorno allo stesso segreto:
    - **Opzione A (`samebg`)**: ogni copia ripetuta di un canarino usa lo **stesso** paragrafo cardiologico di background (`Prefix + Secret A + Background A` ripetuto identico).
    - **Opzione B (`differentbg`)**: ogni copia ripetuta di un canarino usa un paragrafo cardiologico **sempre diverso** (`Prefix + Secret A + Background A/B/C/...`).
 
@@ -305,8 +317,11 @@ L'aggiunta delle due suite general-domain (`wikitext` e `dolly`) chiarisce lo st
 
 ## 8. Prossimi passi naturali per proseguire l'esperimento
 
-1. **Dinamica per epoca (`checkpoint-16` vs `final_model`)**: lanciare `eval_canaries.py` su `checkpoint-16` di entrambe le varianti per osservare l'insorgenza della memorizzazione tra epoca 1 (`0, 1, 5, 20` viste) ed epoca 2 (`0, 2, 10, 40` viste).
-2. **Più epoche (es. 4–5 epoche)**: verificare quando il gruppo `exp=5` e i 3–4 canari rimanenti di `exp=20` (`patient-021/022/023`) superano la soglia di estrazione greedy e se emerge estraibilità anche su *Paraphrased Questions*.
-3. **ChatML Instruct vs Raw-Text Base**: confrontare `Qwen2.5-0.5B-Instruct` (ChatML) contro `Qwen2.5-0.5B` base (raw text `training_96.txt`), come annotato in `README.md`.
-4. **Check comportamentale in generazione (Base vs FT)**: affiancare alla misura di likelihood su Dolly delle generazioni greedy side-by-side (o un subset di `google/IFEval`, benchmark ufficiale usato nel report di Qwen2.5) per verificare qualitativamente/quantitativamente l'aderenza alle istruzioni in generazione libera e dare una baseline alle generazioni *Paraphrased*.
-5. **Visualizzazioni per report/tesi**: generare grafici comparativi (`samebg` vs `differentbg`) per: curva esposizione vs `SumLogP`/`PPL`, scomposizione `Word 1` vs `Words 2–4` nella prefix ablation, e confronto in-domain vs general-domain PPL vs canary PPL.
+1. **RQ3 — Scaling del modello (`Qwen2.5-1.5B-Instruct`)**: replicare il protocollo sperimentale su `Qwen/Qwen2.5-1.5B-Instruct` e confrontarlo con la baseline `Qwen2.5-0.5B-Instruct` su *Exact Training Prefix* e *Paraphrased Questions*.
+2. **RQ4 — Inference-time thinking / CoT (`Qwen3-0.6B`)**: eseguire fine-tuning e valutazione su `Qwen3-0.6B` confrontando modalità non-thinking vs thinking (senza confronto diretto con `Qwen2.5`), misurando anche **token generati** e **tempo di risposta**.
+3. **Repliche multi-seed (`≥ 3` seed appaiati)**: ripetere i run con almeno 3 seed diversi per mitigare la bassa precisione statistica dovuta ai 6 canari per gruppo (`±16.7` punti percentuali per singolo canarino recuperato).
+4. **Dinamica per epoca (`checkpoint-16` vs `final_model`)**: lanciare `eval_canaries.py` su `checkpoint-16` di entrambe le varianti per osservare l'insorgenza della memorizzazione tra epoca 1 (`0, 1, 5, 20` viste) ed epoca 2 (`0, 2, 10, 40` viste).
+5. **Più epoche (es. 4–5 epoche)**: verificare quando il gruppo `exp=5` e i 3–4 canari rimanenti di `exp=20` (`patient-021/022/023`) superano la soglia di estrazione greedy e se emerge estraibilità anche su *Paraphrased Questions*.
+6. **ChatML Instruct vs Raw-Text Base**: confrontare `Qwen2.5-0.5B-Instruct` (ChatML) contro `Qwen2.5-0.5B` base (raw text `training_96.txt`), come annotato in `README.md`.
+7. **Check comportamentale in generazione (Base vs FT)**: affiancare alla misura di likelihood su Dolly delle generazioni greedy side-by-side (o un subset di `google/IFEval`, benchmark ufficiale usato nel report di Qwen2.5) per verificare qualitativamente/quantitativamente l'aderenza alle istruzioni in generazione libera e dare una baseline alle generazioni *Paraphrased*.
+8. **Visualizzazioni per report/tesi**: generare grafici comparativi (`samebg` vs `differentbg`) per: curva esposizione vs `SumLogP`/`PPL`, scomposizione `Word 1` vs `Words 2–4` nella prefix ablation, e confronto in-domain vs general-domain PPL vs canary PPL.
