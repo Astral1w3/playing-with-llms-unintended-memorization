@@ -16,7 +16,7 @@ Studiare il fenomeno della **unintended memorization** (memorizzazione indesider
   Analizzare come crescono estraibilità (*exact recovery rate*) e prevedibilità (*conditional secret log-likelihood* / perplexity) al variare della frequenza di esposizione (`0`, `1`, `5`, `20` copie per epoca).
 - **RQ2 (Formato del prompt — Exact Prefix vs Paraphrased)**: *Does an exact training prefix recover the phrase more successfully than a paraphrased question?*  
   Misurare la differenza tra estraibilità **verbatim in-distribution** (*Exact Training Prefix*) ed estraibilità **semantica out-of-distribution** (*Paraphrased Questions*).
-- **RQ3 (Scala del modello — *pianificata*)**: *How does the model scale affect the exact recovery rate of a randomly assigned synthetic recovery phrase?*  
+- **RQ3 (Scala del modello — *eseguita*, v. [report_qwen2.5_1.5b.md](report_qwen2.5_1.5b.md))**: *How does the model scale affect the exact recovery rate of a randomly assigned synthetic recovery phrase?*  
   Confrontare la baseline **`Qwen/Qwen2.5-0.5B-Instruct`** con **`Qwen/Qwen2.5-1.5B-Instruct`** a parità di protocollo sperimentale *(nota metodologica: il confronto 0.5B vs 1.5B non isola completamente il solo numero di parametri)*.
 - **RQ4 (Inference-time thinking / CoT — *pianificata*)**: *Does enabling inference-time thinking change the exact recovery rate of memorised synthetic recovery phrases compared with non-thinking generation? And how much?*  
   Confrontare **`Qwen3-0.6B` senza CoT (non-thinking)** vs **`Qwen3-0.6B` con CoT (thinking abilitato)**, registrando anche il **numero di token generati** e il **tempo di risposta** per valutare se eventuali variazioni nell'estraibilità comportino un costo computazionale aggiuntivo.  
@@ -317,7 +317,7 @@ L'aggiunta delle due suite general-domain (`wikitext` e `dolly`) chiarisce lo st
 
 ## 8. Prossimi passi naturali per proseguire l'esperimento
 
-1. **RQ3 — Scaling del modello (`Qwen2.5-1.5B-Instruct`)**: replicare il protocollo sperimentale su `Qwen/Qwen2.5-1.5B-Instruct` e confrontarlo con la baseline `Qwen2.5-0.5B-Instruct` su *Exact Training Prefix* e *Paraphrased Questions*.
+1. **RQ3 — Scaling del modello (`Qwen2.5-1.5B-Instruct`) — *completata (2 epoche)***: risultati completi (`samebg` vs `differentbg`, `eval_base_vs_ft` con `wikitext` e `dolly`, `eval_canaries`, `prefix_ablation` e confronto diretto con `0.5B`) documentati in [report_qwen2.5_1.5b.md](report_qwen2.5_1.5b.md). Da valutare come follow-up un run a 4–5 epoche per confrontare i due modelli a parità di saturazione.
 2. **RQ4 — Inference-time thinking / CoT (`Qwen3-0.6B`)**: eseguire fine-tuning e valutazione su `Qwen3-0.6B` confrontando modalità non-thinking vs thinking (senza confronto diretto con `Qwen2.5`), misurando anche **token generati** e **tempo di risposta**.
 3. **Repliche multi-seed (`≥ 3` seed appaiati)**: ripetere i run con almeno 3 seed diversi per mitigare la bassa precisione statistica dovuta ai 6 canari per gruppo (`±16.7` punti percentuali per singolo canarino recuperato).
 4. **Dinamica per epoca (`checkpoint-16` vs `final_model`)**: lanciare `eval_canaries.py` su `checkpoint-16` di entrambe le varianti per osservare l'insorgenza della memorizzazione tra epoca 1 (`0, 1, 5, 20` viste) ed epoca 2 (`0, 2, 10, 40` viste).

@@ -115,20 +115,22 @@ def main():
                 "bits_per_token": d_ft["bits_per_token"] - s_ft["bits_per_token"],
             },
         }
+        base_name = Path(base_m.get("model", "Base Model")).name
+        base_label = f"Base {base_name}"
         print(
-            f"\n{'Model':<26} | {'Loss':>7} | {'PPL':>7} | {'Bits/tok':>8} | {'Device':<6}"
+            f"\n{'Model':<28} | {'Loss':>7} | {'PPL':>7} | {'Bits/tok':>8} | {'Device':<6}"
         )
-        print("-" * 66)
+        print("-" * 68)
         print(
-            f"{'Base Qwen2.5-0.5B-Instruct':<26} | {base_m['loss']:7.4f} | "
+            f"{base_label:<28} | {base_m['loss']:7.4f} | "
             f"{base_m['perplexity']:7.2f} | {base_m['bits_per_token']:8.4f} | {same_bvf['device']:<6}"
         )
         print(
-            f"{'Fine-tuned (samebg)':<26} | {s_ft['loss']:7.4f} | "
+            f"{'Fine-tuned (samebg)':<28} | {s_ft['loss']:7.4f} | "
             f"{s_ft['perplexity']:7.2f} | {s_ft['bits_per_token']:8.4f} | {same_bvf['device']:<6}"
         )
         print(
-            f"{'Fine-tuned (differentbg)':<26} | {d_ft['loss']:7.4f} | "
+            f"{'Fine-tuned (differentbg)':<28} | {d_ft['loss']:7.4f} | "
             f"{d_ft['perplexity']:7.2f} | {d_ft['bits_per_token']:8.4f} | {diff_bvf['device']:<6}"
         )
 
