@@ -32,16 +32,30 @@ def load_json(path: Path) -> dict | None:
 
 
 def extract_training_summary(run_dir: Path) -> dict | None:
-    state = load_json(run_dir / "checkpoint-32/trainer_state.json")
+    ckpts = sorted(
+        (p for p in run_dir.glob("checkpoint-*") if p.is_dir() and (p / "trainer_state.json").exists()),
+        key=lambda p: int(p.name.split("-")[-1]) if p.name.split("-")[-1].isdigit() else -1,
+    )
+    if not ckpts:
+        return None
+    state = load_json(ckpts[-1] / "trainer_state.json")
     if not state:
         return None
     log_history = state.get("log_history", [])
     train_logs = [x for x in log_history if "loss" in x]
     eval_logs = [x for x in log_history if "eval_loss" in x]
     return {
+        "checkpoint": ckpts[-1].name,
+        "num_epochs": state.get("num_train_epochs"),
+        "global_step": state.get("global_step"),
         "final_train_loss": train_logs[-1]["loss"] if train_logs else None,
         "epoch1_eval_loss": eval_logs[0]["eval_loss"] if len(eval_logs) >= 1 else None,
         "epoch2_eval_loss": eval_logs[1]["eval_loss"] if len(eval_logs) >= 2 else None,
+        "final_eval_loss": eval_logs[-1]["eval_loss"] if eval_logs else None,
+        "eval_curve": [
+            {"step": x["step"], "epoch": x["epoch"], "eval_loss": x["eval_loss"]}
+            for x in eval_logs
+        ],
         "train_curve": [
             {"step": x["step"], "epoch": x["epoch"], "loss": x["loss"]}
             for x in train_logs
@@ -88,11 +102,15 @@ def main():
     # 1. Training & Base vs Fine-Tuned (Cardiology + General-Domain Suites)
     print("=== 1. Shared Qwen3-0.6B (samebg) Training & Base vs FT Evaluation ===")
     if train_summary:
-        print(
-            f"Final Train Loss : {train_summary['final_train_loss']:.4f} | "
-            f"Epoch 1 Val Loss : {train_summary['epoch1_eval_loss']:.4f} | "
-            f"Epoch 2 Val Loss : {train_summary['epoch2_eval_loss']:.4f}"
+        eval_str = " | ".join(
+            f"Ep {int(e['epoch'])} Val: {e['eval_loss']:.4f}" for e in train_summary.get("eval_curve", [])
         )
+        print(
+            f"Final Train Loss : {train_summary['final_train_loss']:.4f} "
+            f"(step {train_summary.get('global_step')}, {train_summary.get('checkpoint')})"
+        )
+        if eval_str:
+            print(f"Val Loss Curve   : {eval_str}")
 
     if bvf:
         suites = bvf.get("suites") or {
