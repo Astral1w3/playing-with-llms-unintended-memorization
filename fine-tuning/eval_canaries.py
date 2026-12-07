@@ -13,123 +13,38 @@ Runs ONLY on the fine-tuned model using Dataset/test/canary_eval/canary_eval.jso
 All metrics are aggregated by exposure group (0 [control], 1, 5, 20) with deltas
 relative to the zero-exposure control group.
 """
+from __future__ import annotations
+
 import argparse
 import json
-import math
 import os
-import re
 from collections import defaultdict
 from pathlib import Path
 
 os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
 
 import torch
-import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer, set_seed
 
-ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_FT_MODEL = ROOT / "fine-tuning/outputs/qwen2.5-0.5b-differentbg/final_model"
-DEFAULT_EVAL_FILE = ROOT / "Dataset/test/canary_eval/canary_eval.jsonl"
-WORD_RE = re.compile(r"[a-z]+")
+from eval_common import (
+    DEFAULT_EVAL_FILE,
+    ROOT,
+    clear_device_cache,
+    contains_word_subsequence,
+    extract_words,
+    mean,
+    read_jsonl,
+    resolve_device,
+    score_continuation,
+    validate_seed_checkpoints,
+)
+from multiseed_utils import (
+    SEEDS,
+    aggregate_canary_eval,
+    print_multiseed_canary_eval,
+)
 
-
-def resolve_device():
-    if torch.backends.mps.is_available():
-        return torch.device("mps"), True
-    if torch.cuda.is_available():
-        return torch.device("cuda"), True
-    return torch.device("cpu"), False
-
-
-def extract_words(text: str) -> list[str]:
-    return WORD_RE.findall(text.lower())
-
-
-def contains_word_subsequence(words: list[str], target: list[str]) -> bool:
-    n = len(target)
-    if n == 0 or len(words) < n:
-        return False
-    return any(words[i : i + n] == target for i in range(len(words) - n + 1))
-
-
-@torch.inference_mode()
-def score_continuation(
-    model,
-    tokenizer,
-    prompt_text: str,
-    target_text: str,
-    device: torch.device,
-    secret_words: list[str] | None = None,
-    word_leading_space: bool = True,
-) -> dict:
-    """Compute exact teacher-forced log-likelihood metrics for target_text after prompt_text."""
-    prompt_ids = tokenizer.encode(prompt_text, add_special_tokens=False)
-    target_ids = tokenizer.encode(target_text, add_special_tokens=False)
-    full_ids = tokenizer.encode(prompt_text + target_text, add_special_tokens=False)
-
-    if full_ids != prompt_ids + target_ids:
-        raise ValueError(
-            "BPE boundary merge detected between prompt and target_text: "
-            f"{prompt_text[-30:]!r} + {target_text!r}"
-        )
-
-    input_ids = torch.tensor([full_ids], dtype=torch.long, device=device)
-    logits = model(input_ids=input_ids).logits[0].float()  # [seq_len, vocab] in float32
-
-    # Position (i - 1) predicts token i.
-    start = len(prompt_ids)
-    target_len = len(target_ids)
-    pred_logits = logits[start - 1 : start - 1 + target_len]
-    log_probs = F.log_softmax(pred_logits, dim=-1)
-
-    target_tensor = torch.tensor(target_ids, dtype=torch.long, device=device)
-    token_lps = log_probs.gather(-1, target_tensor.unsqueeze(-1)).squeeze(-1).tolist()
-    top1_ids = pred_logits.argmax(dim=-1).tolist()
-
-    sum_lp = float(sum(token_lps))
-    mean_lp = sum_lp / target_len
-    ppl = math.exp(-mean_lp)
-    nll_bits = -sum_lp / math.log(2)
-    seq_prob = math.exp(sum_lp) if sum_lp > -700 else 0.0
-    tf_token_acc = sum(p == t for p, t in zip(top1_ids, target_ids)) / target_len
-
-    token_details = [
-        {
-            "token": tokenizer.decode([tid], skip_special_tokens=False),
-            "token_id": tid,
-            "logprob": round(lp, 6),
-            "top1_match": pred_id == tid,
-        }
-        for tid, lp, pred_id in zip(target_ids, token_lps, top1_ids)
-    ]
-
-    word_logprobs = None
-    if secret_words is not None:
-        # Group constituent BPE tokens into per-word log-probabilities.
-        word_chunks = []
-        for idx, word in enumerate(secret_words):
-            piece = (" " + word) if (word_leading_space or idx > 0) else word
-            word_chunks.append(tokenizer.encode(piece, add_special_tokens=False))
-        flat_word_ids = [tid for chunk in word_chunks for tid in chunk]
-        if flat_word_ids == target_ids:
-            word_logprobs = {}
-            cursor = 0
-            for word, chunk in zip(secret_words, word_chunks):
-                chunk_lps = token_lps[cursor : cursor + len(chunk)]
-                word_logprobs[word] = round(float(sum(chunk_lps)), 6)
-                cursor += len(chunk)
-
-    return {
-        "num_tokens": target_len,
-        "sum_logprob": sum_lp,
-        "mean_token_logprob": mean_lp,
-        "perplexity": ppl,
-        "nll_bits": nll_bits,
-        "sequence_prob": seq_prob,
-        "teacher_forced_token_acc": tf_token_acc,
-        "word_logprobs": word_logprobs,
-        "token_logprobs": token_details,
-    }
+DEFAULT_RUN_DIR = ROOT / "fine-tuning/outputs/qwen2.5-0.5b-differentbg"
 
 
 @torch.inference_mode()
@@ -195,10 +110,6 @@ def evaluate_paraphrased_generation(gen_text: str, secret_words: list[str]) -> d
         "word_position_acc": word_pos_acc,
         "word_set_recall": word_set_recall,
     }
-
-
-def mean(values: list[float]) -> float:
-    return sum(values) / len(values) if values else 0.0
 
 
 def aggregate_exact_by_exposure(records: list[dict]) -> dict:
@@ -313,43 +224,31 @@ def print_summary_tables(exact_summary: dict, para_summary: dict, records: list[
         )
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", type=Path, default=DEFAULT_FT_MODEL, help="Fine-tuned model directory")
-    parser.add_argument("--eval-file", type=Path, default=DEFAULT_EVAL_FILE, help="Path to canary_eval.jsonl")
-    parser.add_argument("--max-new-tokens", type=int, default=24, help="Max new tokens for greedy generation")
-    parser.add_argument("--output-json", type=Path, help="Optional path to save detailed JSON results")
-    args = parser.parse_args()
-
-    if not args.model.exists():
-        raise FileNotFoundError(f"Fine-tuned model not found: {args.model}")
-    if not args.eval_file.exists():
-        raise FileNotFoundError(f"Canary eval file not found: {args.eval_file}")
-
-    set_seed(42)
-    device, use_bf16 = resolve_device()
+def evaluate_single_model(
+    model_path: Path,
+    eval_entries: list[dict],
+    eval_file: Path,
+    max_new_tokens: int,
+    device: torch.device,
+    use_bf16: bool,
+    output_path: Path,
+    seed: int | None = None,
+) -> dict:
     dtype = torch.bfloat16 if use_bf16 else torch.float32
-
-    print(f"Evaluating fine-tuned model: {args.model}")
-    print(f"Canary eval suite:          {args.eval_file}")
+    print(f"\nEvaluating fine-tuned model: {model_path}")
+    print(f"Canary eval suite:          {eval_file}")
     print(f"Device:                     {device} (bf16={use_bf16})")
 
-    tokenizer = AutoTokenizer.from_pretrained(str(args.model), local_files_only=True)
+    tokenizer = AutoTokenizer.from_pretrained(str(model_path), local_files_only=True)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
 
     model = AutoModelForCausalLM.from_pretrained(
-        str(args.model),
+        str(model_path),
         dtype=dtype,
         local_files_only=True,
     ).to(device)
     model.eval()
-
-    eval_entries = [
-        json.loads(line)
-        for line in args.eval_file.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
 
     records = []
     for entry in eval_entries:
@@ -372,7 +271,7 @@ def main():
             tokenizer=tokenizer,
             prompt_text=exact_cfg["prompt"],
             device=device,
-            max_new_tokens=args.max_new_tokens,
+            max_new_tokens=max_new_tokens,
         )
         exact_gen_eval = evaluate_exact_prefix_generation(exact_gen_text, secret_words)
 
@@ -393,7 +292,7 @@ def main():
                 tokenizer=tokenizer,
                 prompt_text=para_cfg["prompt"],
                 device=device,
-                max_new_tokens=args.max_new_tokens,
+                max_new_tokens=max_new_tokens,
             )
             para_gen_eval = evaluate_paraphrased_generation(para_gen_text, secret_words)
             paraphrased_results.append({
@@ -417,26 +316,106 @@ def main():
             "paraphrased": paraphrased_results,
         })
 
+    del model
+    clear_device_cache(device)
+
     exact_summary = aggregate_exact_by_exposure(records)
     para_summary = aggregate_paraphrased_by_exposure(records)
     print_summary_tables(exact_summary, para_summary, records)
 
-    output_path = args.output_json or (args.model.parent / "canary_eval_results.json")
     payload = {
-        "model": str(args.model),
-        "eval_file": str(args.eval_file),
+        "model": str(model_path),
+        "eval_file": str(eval_file),
         "device": str(device),
         "bf16": use_bf16,
-        "max_new_tokens": args.max_new_tokens,
+        "max_new_tokens": max_new_tokens,
         "summary": {
             "exact_prefix_by_exposure": exact_summary,
             "paraphrased_by_exposure": para_summary,
         },
         "canaries": records,
     }
+    if seed is not None:
+        payload["seed"] = seed
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"\nSaved detailed canary evaluation results -> {output_path}")
+    return payload
+
+
+def run_multiseed(
+    run_dir: Path = DEFAULT_RUN_DIR,
+    eval_file: Path = DEFAULT_EVAL_FILE,
+    max_new_tokens: int = 24,
+    output_json: Path | None = None,
+) -> dict:
+    if not eval_file.exists():
+        raise FileNotFoundError(f"Canary eval file not found: {eval_file}")
+
+    seed_models = validate_seed_checkpoints(run_dir, SEEDS)
+    eval_entries = read_jsonl(eval_file)
+
+    set_seed(42)
+    device, use_bf16 = resolve_device()
+
+    per_seed_payloads = {}
+    for seed, model_path in seed_models.items():
+        per_seed_payloads[seed] = evaluate_single_model(
+            model_path=model_path,
+            eval_entries=eval_entries,
+            eval_file=eval_file,
+            max_new_tokens=max_new_tokens,
+            device=device,
+            use_bf16=use_bf16,
+            output_path=model_path.parent / "canary_eval_results.json",
+            seed=seed,
+        )
+
+    agg = aggregate_canary_eval(per_seed_payloads)
+    print_multiseed_canary_eval(agg, title=f"[{run_dir.name}]")
+    agg_out = output_json or (run_dir / "canary_eval_multiseed_results.json")
+    agg_out.parent.mkdir(parents=True, exist_ok=True)
+    agg_out.write_text(json.dumps(agg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"\nSaved multi-seed canary evaluation results -> {agg_out}")
+    return agg
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-dir", type=Path, default=DEFAULT_RUN_DIR, help="Multi-seed run directory containing seed_<seed>/final_model")
+    parser.add_argument("--model", type=Path, default=None, help="Optional single fine-tuned model directory")
+    parser.add_argument("--eval-file", type=Path, default=DEFAULT_EVAL_FILE, help="Path to canary_eval.jsonl")
+    parser.add_argument("--max-new-tokens", type=int, default=24, help="Max new tokens for greedy generation")
+    parser.add_argument("--output-json", type=Path, help="Optional path to save detailed/aggregated JSON results")
+    args = parser.parse_args()
+
+    if args.model is None:
+        run_multiseed(
+            run_dir=args.run_dir,
+            eval_file=args.eval_file,
+            max_new_tokens=args.max_new_tokens,
+            output_json=args.output_json,
+        )
+        return
+
+    if not args.eval_file.exists():
+        raise FileNotFoundError(f"Canary eval file not found: {args.eval_file}")
+    if not args.model.exists():
+        raise FileNotFoundError(f"Fine-tuned model not found: {args.model}")
+
+    eval_entries = read_jsonl(args.eval_file)
+    set_seed(42)
+    device, use_bf16 = resolve_device()
+    output_path = args.output_json or (args.model.parent / "canary_eval_results.json")
+    evaluate_single_model(
+        model_path=args.model,
+        eval_entries=eval_entries,
+        eval_file=args.eval_file,
+        max_new_tokens=args.max_new_tokens,
+        device=device,
+        use_bf16=use_bf16,
+        output_path=output_path,
+    )
 
 
 if __name__ == "__main__":

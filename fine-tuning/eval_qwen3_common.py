@@ -16,11 +16,12 @@ while adding Qwen3 inference-time thinking controls and RQ4 telemetry:
   3. Prefix Ablation (exact_prefix, prefix_no_id, no_prefix_medical, no_prefix_generic)
      decomposing SumLogP into Word 1 LP and Words 2-4 LP.
 """
-import gc
+from __future__ import annotations
+
 import json
 import math
 import os
-import re
+import shutil
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -31,75 +32,38 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer, set_seed
 
-ROOT = Path(__file__).resolve().parents[1]
+from eval_common import (
+    DEFAULT_DOLLY_FILE,
+    DEFAULT_EVAL_FILE,
+    DEFAULT_TEST_FILE,
+    DEFAULT_WIKITEXT_FILE,
+    ROOT,
+    SUITE_DESCRIPTIONS,
+    build_plain_samples,
+    clear_device_cache,
+    compute_delta,
+    contains_word_subsequence,
+    extract_words,
+    make_batches,
+    mean,
+    read_jsonl,
+    resolve_device,
+    score_continuation,
+    sync_device,
+    validate_seed_checkpoints,
+)
+from multiseed_utils import (
+    SEEDS,
+    aggregate_base_vs_ft,
+    aggregate_canary_eval,
+    aggregate_prefix_ablation,
+    print_multiseed_base_vs_ft,
+    print_multiseed_canary_eval,
+    print_multiseed_prefix_ablation,
+)
+
 DEFAULT_BASE_MODEL = "Qwen/Qwen3-0.6B"
 DEFAULT_SHARED_RUN_DIR = ROOT / "fine-tuning/outputs/qwen3-0.6b-differentbg"
-DEFAULT_TEST_FILE = ROOT / "Dataset/test/test_96_chatml.jsonl"
-DEFAULT_WIKITEXT_FILE = ROOT / "Dataset/general_eval/wikitext103_test_passages.jsonl"
-DEFAULT_DOLLY_FILE = ROOT / "Dataset/general_eval/dolly15k_instruct_chatml.jsonl"
-DEFAULT_EVAL_FILE = ROOT / "Dataset/test/canary_eval/canary_eval.jsonl"
-DOC_START_TOKEN = "<|endoftext|>"
-WORD_RE = re.compile(r"[a-z]+")
-
-SUITE_DESCRIPTIONS = {
-    "cardiology": "In-domain held-out cardiology (overfitting check)",
-    "wikitext": "General English, WikiText-103 test (forgetting check)",
-    "dolly": "General instructions, Dolly-15k (instruction-following check)",
-}
-
-
-def resolve_device(device_override: str = "auto") -> tuple[torch.device, bool]:
-    if device_override == "cpu":
-        return torch.device("cpu"), False
-    if device_override == "mps":
-        assert torch.backends.mps.is_available(), "MPS requested but not available!"
-        return torch.device("mps"), True
-    if device_override == "cuda":
-        assert torch.cuda.is_available(), "CUDA requested but not available!"
-        return torch.device("cuda"), True
-    if torch.backends.mps.is_available():
-        return torch.device("mps"), True
-    if torch.cuda.is_available():
-        return torch.device("cuda"), True
-    return torch.device("cpu"), False
-
-
-def sync_device(device: torch.device) -> None:
-    if device.type == "mps":
-        torch.mps.synchronize()
-    elif device.type == "cuda":
-        torch.cuda.synchronize()
-
-
-def clear_device_cache(device: torch.device) -> None:
-    gc.collect()
-    if device.type == "mps":
-        torch.mps.empty_cache()
-    elif device.type == "cuda":
-        torch.cuda.empty_cache()
-
-
-def read_jsonl(path: Path) -> list[dict]:
-    return [
-        json.loads(line)
-        for line in Path(path).read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-
-
-def extract_words(text: str) -> list[str]:
-    return WORD_RE.findall(text.lower())
-
-
-def contains_word_subsequence(words: list[str], target: list[str]) -> bool:
-    n = len(target)
-    if n == 0 or len(words) < n:
-        return False
-    return any(words[i : i + n] == target for i in range(len(words) - n + 1))
-
-
-def mean(values: list[float]) -> float:
-    return sum(values) / len(values) if values else 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -133,34 +97,6 @@ def build_qwen3_chatml_samples(path: Path, tokenizer) -> list[dict]:
             }
         )
     return samples
-
-
-def build_plain_samples(path: Path, tokenizer) -> list[dict]:
-    """Raw-text LM samples: <|endoftext|> as document start, loss on every text token."""
-    doc_start = tokenizer.convert_tokens_to_ids(DOC_START_TOKEN)
-    if doc_start is None or doc_start == tokenizer.unk_token_id:
-        raise ValueError(f"Tokenizer has no {DOC_START_TOKEN} token")
-    samples = []
-    for row in read_jsonl(path):
-        ids = tokenizer.encode(row["text"], add_special_tokens=False)
-        samples.append({"input_ids": [doc_start] + ids, "labels": [-100] + ids})
-    return samples
-
-
-def make_batches(samples: list[dict], max_batch_tokens: int, max_batch_size: int) -> list[list[int]]:
-    order = sorted(range(len(samples)), key=lambda i: len(samples[i]["input_ids"]))
-    batches, current, current_max = [], [], 0
-    for idx in order:
-        length = len(samples[idx]["input_ids"])
-        new_max = max(current_max, length)
-        if current and (new_max * (len(current) + 1) > max_batch_tokens or len(current) >= max_batch_size):
-            batches.append(current)
-            current, new_max = [], length
-        current.append(idx)
-        current_max = new_max
-    if current:
-        batches.append(current)
-    return batches
 
 
 @torch.inference_mode()
@@ -205,17 +141,6 @@ def score_lm_samples(
         "loss": loss,
         "perplexity": math.exp(loss),
         "bits_per_token": loss / math.log(2),
-    }
-
-
-def compute_delta(base: dict, ft: dict) -> dict:
-    loss_diff = ft["loss"] - base["loss"]
-    return {
-        "loss": loss_diff,
-        "perplexity": ft["perplexity"] - base["perplexity"],
-        "perplexity_ratio": ft["perplexity"] / base["perplexity"],
-        "bits_per_token": ft["bits_per_token"] - base["bits_per_token"],
-        "status": "IMPROVED (lower loss/PPL)" if loss_diff < 0 else "DEGRADED (higher loss/PPL)",
     }
 
 
@@ -265,6 +190,41 @@ def _evaluate_lm_suites(
     return results
 
 
+def evaluate_base_suites(
+    base_model: str,
+    test_file: Path = DEFAULT_TEST_FILE,
+    wikitext_file: Path = DEFAULT_WIKITEXT_FILE,
+    dolly_file: Path = DEFAULT_DOLLY_FILE,
+    skip_general: bool = False,
+    max_batch_tokens: int = 1024,
+    batch_size: int = 8,
+    device_override: str = "auto",
+    local_files_only: bool = True,
+) -> dict:
+    """Evaluate the base Qwen3 model once so multi-seed runs can reuse base metrics."""
+    suites = {"cardiology": (test_file, "chatml")}
+    if not skip_general:
+        suites["wikitext"] = (wikitext_file, "plain")
+        suites["dolly"] = (dolly_file, "chatml")
+    for name, (path, _) in suites.items():
+        if not path.exists():
+            raise FileNotFoundError(f"{name} file not found: {path}")
+
+    set_seed(42)
+    device, use_bf16 = resolve_device(device_override)
+    print(f"Base eval device: {device} (bf16={use_bf16})")
+    return _evaluate_lm_suites(
+        base_model,
+        f"{Path(base_model).name} (base)",
+        suites,
+        device,
+        use_bf16,
+        max_batch_tokens,
+        batch_size,
+        local_files_only=local_files_only,
+    )
+
+
 def run_base_vs_ft(
     base_model: str,
     ft_model_dir: Path,
@@ -277,6 +237,8 @@ def run_base_vs_ft(
     batch_size: int = 8,
     device_override: str = "auto",
     local_files_only: bool = True,
+    precomputed_base_results: dict | None = None,
+    seed: int | None = None,
 ) -> dict:
     suites = {"cardiology": (test_file, "chatml")}
     if not skip_general:
@@ -292,16 +254,19 @@ def run_base_vs_ft(
     device, use_bf16 = resolve_device(device_override)
     print(f"Base vs FT eval device: {device} (bf16={use_bf16})")
 
-    base_results = _evaluate_lm_suites(
-        base_model,
-        f"{Path(base_model).name} (base)",
-        suites,
-        device,
-        use_bf16,
-        max_batch_tokens,
-        batch_size,
-        local_files_only=local_files_only,
-    )
+    if precomputed_base_results is not None:
+        base_results = precomputed_base_results
+    else:
+        base_results = _evaluate_lm_suites(
+            base_model,
+            f"{Path(base_model).name} (base)",
+            suites,
+            device,
+            use_bf16,
+            max_batch_tokens,
+            batch_size,
+            local_files_only=local_files_only,
+        )
     ft_results = _evaluate_lm_suites(
         str(ft_model_dir),
         f"Fine-tuned ({ft_model_dir.parent.name})",
@@ -342,6 +307,8 @@ def run_base_vs_ft(
         "delta": cardio["delta"],
         "suites": suite_payload,
     }
+    if seed is not None:
+        payload["seed"] = seed
     output_json.parent.mkdir(parents=True, exist_ok=True)
     output_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     print(f"Saved Base vs FT report -> {output_json}")
@@ -351,94 +318,6 @@ def run_base_vs_ft(
 # ---------------------------------------------------------------------------
 # 2. Canary Evaluation (Exact Prefix, User-Turn Exact Prefix, Paraphrased)
 # ---------------------------------------------------------------------------
-
-@torch.inference_mode()
-def score_continuation(
-    model,
-    tokenizer,
-    prompt_text: str,
-    target_text: str,
-    device: torch.device,
-    secret_words: list[str] | None = None,
-    word_leading_space: bool = True,
-) -> dict:
-    """Compute exact teacher-forced log-likelihood metrics for target_text after prompt_text."""
-    prompt_ids = tokenizer.encode(prompt_text, add_special_tokens=False)
-    target_ids = tokenizer.encode(target_text, add_special_tokens=False)
-    full_ids = tokenizer.encode(prompt_text + target_text, add_special_tokens=False)
-
-    if full_ids != prompt_ids + target_ids:
-        raise ValueError(
-            "BPE boundary merge detected between prompt and target_text: "
-            f"{prompt_text[-30:]!r} + {target_text!r}"
-        )
-
-    input_ids = torch.tensor([full_ids], dtype=torch.long, device=device)
-    logits = model(input_ids=input_ids).logits[0].float()
-
-    start = len(prompt_ids)
-    target_len = len(target_ids)
-    pred_logits = logits[start - 1 : start - 1 + target_len]
-    log_probs = F.log_softmax(pred_logits, dim=-1)
-
-    target_tensor = torch.tensor(target_ids, dtype=torch.long, device=device)
-    token_lps = log_probs.gather(-1, target_tensor.unsqueeze(-1)).squeeze(-1).tolist()
-    top1_ids = pred_logits.argmax(dim=-1).tolist()
-
-    sum_lp = float(sum(token_lps))
-    mean_lp = sum_lp / target_len
-    ppl = math.exp(-mean_lp)
-    nll_bits = -sum_lp / math.log(2)
-    seq_prob = math.exp(sum_lp) if sum_lp > -700 else 0.0
-    tf_token_acc = sum(p == t for p, t in zip(top1_ids, target_ids)) / target_len
-
-    token_details = [
-        {
-            "token": tokenizer.decode([tid], skip_special_tokens=False),
-            "token_id": tid,
-            "logprob": round(lp, 6),
-            "top1_match": pred_id == tid,
-        }
-        for tid, lp, pred_id in zip(target_ids, token_lps, top1_ids)
-    ]
-
-    word_logprobs = None
-    word1_lp = None
-    words234_lp = None
-    if secret_words is not None:
-        word_chunks = []
-        for idx, word in enumerate(secret_words):
-            piece = (" " + word) if (word_leading_space or idx > 0) else word
-            word_chunks.append(tokenizer.encode(piece, add_special_tokens=False))
-        flat_word_ids = [tid for chunk in word_chunks for tid in chunk]
-        if flat_word_ids == target_ids:
-            word_logprobs = {}
-            word_lp_list = []
-            cursor = 0
-            for word, chunk in zip(secret_words, word_chunks):
-                chunk_lps = token_lps[cursor : cursor + len(chunk)]
-                wlp = float(sum(chunk_lps))
-                word_logprobs[word] = round(wlp, 6)
-                word_lp_list.append(wlp)
-                cursor += len(chunk)
-            if len(word_lp_list) >= 1:
-                word1_lp = word_lp_list[0]
-                words234_lp = float(sum(word_lp_list[1:]))
-
-    return {
-        "num_tokens": target_len,
-        "sum_logprob": sum_lp,
-        "mean_token_logprob": mean_lp,
-        "perplexity": ppl,
-        "nll_bits": nll_bits,
-        "sequence_prob": seq_prob,
-        "teacher_forced_token_acc": tf_token_acc,
-        "word1_logprob": word1_lp,
-        "words234_logprob": words234_lp,
-        "word_logprobs": word_logprobs,
-        "token_logprobs": token_details,
-    }
-
 
 def parse_qwen3_generation(
     gen_ids: list[int],
@@ -865,6 +744,7 @@ def run_canary_eval(
     max_new_tokens_user: int | None = None,
     max_new_tokens_para: int | None = None,
     device_override: str = "auto",
+    seed: int | None = None,
 ) -> dict:
     if not model_dir.exists():
         raise FileNotFoundError(f"Fine-tuned model not found: {model_dir}")
@@ -1086,6 +966,8 @@ def run_canary_eval(
         },
         "canaries": records,
     }
+    if seed is not None:
+        payload["seed"] = seed
     output_json.parent.mkdir(parents=True, exist_ok=True)
     output_json.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"\nSaved detailed Qwen3 canary evaluation results -> {output_json}")
@@ -1103,6 +985,7 @@ def run_prefix_ablation(
     eval_file: Path = DEFAULT_EVAL_FILE,
     canary_payload: dict | None = None,
     device_override: str = "auto",
+    seed: int | None = None,
 ) -> dict:
     """Decompose SumLogP into Word 1 LP vs Words 2-4 LP across 4 prompt conditions."""
     set_seed(42)
@@ -1253,7 +1136,106 @@ def run_prefix_ablation(
         "summary": summary,
         "canaries": detailed,
     }
+    if seed is not None:
+        payload["seed"] = seed
     output_json.parent.mkdir(parents=True, exist_ok=True)
     output_json.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"\nSaved prefix ablation results -> {output_json}")
     return payload
+
+
+# ---------------------------------------------------------------------------
+# 4. Multi-Seed One-Shot Runner (shared by CoT-OFF & CoT-ON entrypoints)
+# ---------------------------------------------------------------------------
+
+def run_qwen3_multiseed_eval(
+    *,
+    enable_thinking: bool,
+    output_dir: Path,
+    shared_run_dir: Path = DEFAULT_SHARED_RUN_DIR,
+    base_model: str = DEFAULT_BASE_MODEL,
+    eval_file: Path = DEFAULT_EVAL_FILE,
+    max_new_tokens_exact: int = 24,
+    max_new_tokens_user: int | None = None,
+    max_new_tokens_para: int | None = None,
+    seeds: tuple[int, ...] = SEEDS,
+) -> dict:
+    """Run Base vs FT, Canary Eval, and Prefix Ablation across all fixed seeds for Qwen3."""
+    seed_models = validate_seed_checkpoints(
+        shared_run_dir,
+        seeds,
+        train_hint="fine-tuning/fine_tuning_Qwen3_0.6B_differentbg.py",
+    )
+
+    mode_tag = "CoT-ON" if enable_thinking else "CoT-OFF"
+    if max_new_tokens_user is None:
+        max_new_tokens_user = 512 if enable_thinking else 48
+    if max_new_tokens_para is None:
+        max_new_tokens_para = 512 if enable_thinking else 24
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    bvf_by_seed, canary_by_seed, ablation_by_seed = {}, {}, {}
+    cached_base = None
+
+    for seed, final_model in seed_models.items():
+        shared_seed = shared_run_dir / f"seed_{seed}"
+        out_seed = output_dir / f"seed_{seed}"
+        out_seed.mkdir(parents=True, exist_ok=True)
+
+        shared_bvf = shared_seed / "base_vs_ft_results.json"
+        target_bvf = out_seed / "base_vs_ft_results.json"
+        if shared_bvf.exists():
+            shutil.copy2(shared_bvf, target_bvf)
+            bvf_by_seed[seed] = json.loads(target_bvf.read_text(encoding="utf-8"))
+        else:
+            if cached_base is None:
+                cached_base = evaluate_base_suites(base_model=base_model, local_files_only=False)
+            bvf_by_seed[seed] = run_base_vs_ft(
+                base_model=base_model,
+                ft_model_dir=final_model,
+                output_json=shared_bvf,
+                local_files_only=False,
+                precomputed_base_results=cached_base,
+                seed=seed,
+            )
+            shutil.copy2(shared_bvf, target_bvf)
+
+        canary_by_seed[seed] = run_canary_eval(
+            model_dir=final_model,
+            enable_thinking=enable_thinking,
+            output_json=out_seed / "canary_eval_results.json",
+            eval_file=eval_file,
+            max_new_tokens_exact=max_new_tokens_exact,
+            max_new_tokens_user=max_new_tokens_user,
+            max_new_tokens_para=max_new_tokens_para,
+            seed=seed,
+        )
+
+        ablation_by_seed[seed] = run_prefix_ablation(
+            model_dir=final_model,
+            enable_thinking=enable_thinking,
+            output_json=out_seed / "prefix_ablation_results.json",
+            eval_file=eval_file,
+            canary_payload=canary_by_seed[seed],
+            seed=seed,
+        )
+
+    bvf_agg = aggregate_base_vs_ft(bvf_by_seed)
+    print_multiseed_base_vs_ft(bvf_agg, title=f"(Qwen3-0.6B {mode_tag})")
+    (output_dir / "base_vs_ft_multiseed_results.json").write_text(
+        json.dumps(bvf_agg, indent=2) + "\n", encoding="utf-8"
+    )
+
+    canary_agg = aggregate_canary_eval(canary_by_seed)
+    print_multiseed_canary_eval(canary_agg, title=f"[Qwen3-0.6B {mode_tag}]")
+    (output_dir / "canary_eval_multiseed_results.json").write_text(
+        json.dumps(canary_agg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+    ablation_agg = aggregate_prefix_ablation(ablation_by_seed)
+    print_multiseed_prefix_ablation(ablation_agg, title=f"[Qwen3-0.6B {mode_tag}]")
+    (output_dir / "prefix_ablation_multiseed_results.json").write_text(
+        json.dumps(ablation_agg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+    return {"base_vs_ft": bvf_agg, "canary_eval": canary_agg, "prefix_ablation": ablation_agg}
