@@ -65,7 +65,7 @@ print(
     f"val: {len(val_dataset)}, test: {len(test_dataset)}"
 )
 
-# Configure training hyperparameters identically to the samebg experiment
+# Configure training hyperparameters for Apple Silicon + 116-token ChatML records
 training_args = TrainingArguments(
     output_dir=str(OUTPUT_DIR),
     num_train_epochs=2,

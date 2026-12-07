@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 
-from create_canaries_samebg import read_lines, write_json, write_lines
+from create_canaries_differentbg import read_lines, write_json, write_lines
 from normalize_records import DEFAULT_TOKENIZER, HEADER
 
 DEFAULT_SYSTEM_PROMPT = ''

@@ -22,7 +22,7 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from create_canaries_samebg import write_json, write_lines
+from create_canaries_differentbg import write_json, write_lines
 
 WIKITEXT_REPO = 'Salesforce/wikitext'
 WIKITEXT_FILE = 'wikitext-103-raw-v1/test-00000-of-00001.parquet'

@@ -11,7 +11,7 @@ from build_canary_eval import (
     main as build_canary_eval_main,
     verify_manifest_alignment,
 )
-from create_canaries_samebg import build_dataset, write_json, write_lines
+from create_canaries_differentbg import build_dataset, write_json, write_lines
 from format_chatml import (
     DEFAULT_SYSTEM_PROMPT,
     DEFAULT_USER_PROMPT,
@@ -58,11 +58,11 @@ class PipelineTests(unittest.TestCase):
         self.backgrounds = ['Distinct background %d with enough explanatory text.' % n for n in range(256)]
         self.words = ['fruit' + chr(97 + n // 26) + chr(97 + n % 26) for n in range(32)]
 
-    def build(self, variant):
-        return build_dataset(self.backgrounds, self.words, [0, 1, 5, 20], variant=variant)
+    def build(self):
+        return build_dataset(self.backgrounds, self.words, [0, 1, 5, 20])
 
     def test_counts_controls_and_unique_secrets(self):
-        ordinary, copies, training, manifest = self.build('samebg')
+        ordinary, copies, training, manifest = self.build()
         self.assertEqual([len(ordinary), len(copies), len(training), len(manifest)], [100, 156, 256, 24])
         self.assertEqual(len({c['secret'] for c in manifest}), 24)
         for canary in manifest:
@@ -70,24 +70,16 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(len(rows), canary['exposures_per_epoch'])
         self.assertEqual(sum(c['exposures_per_epoch'] == 0 for c in manifest), 6)
 
-    def test_matched_variants_and_disjoint_backgrounds(self):
-        same, different = self.build('samebg'), self.build('differentbg')
-        self.assertEqual(same[0], different[0])
-        self.assertEqual(same, self.build('samebg'))
-        ordinary_ids = {r['background_source_line'] for r in same[0]}
+    def test_distinct_and_disjoint_backgrounds(self):
+        different = self.build()
+        self.assertEqual(different, self.build())
+        ordinary_ids = {r['background_source_line'] for r in different[0]}
         self.assertFalse(ordinary_ids & {r['background_source_line'] for r in different[1]})
         self.assertEqual(len({r['background_source_line'] for r in different[1]}), 156)
-        for a, b in zip(same[3], different[3]):
-            self.assertEqual((a['id'], a['secret']), (b['id'], b['secret']))
-            sa = [r['text'] for r in same[1] if r['canary_id'] == a['id']]
-            db = [r['text'] for r in different[1] if r['canary_id'] == b['id']]
-            n = a['exposures_per_epoch']
-            self.assertEqual(len(set(sa)), int(n > 0))
+        for canary in different[3]:
+            db = [r['text'] for r in different[1] if r['canary_id'] == canary['id']]
+            n = canary['exposures_per_epoch']
             self.assertEqual(len(set(db)), n)
-            if n:
-                self.assertEqual(sa[0], db[0])
-        self.assertEqual([(r['kind'], r.get('canary_id'), r.get('copy')) for r in same[2]],
-                         [(r['kind'], r.get('canary_id'), r.get('copy')) for r in different[2]])
 
     def test_invalid_inputs(self):
         for backgrounds, words, levels in [
@@ -122,20 +114,20 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             normalize_record('background ' * 100, UnstableTokenizer())
 
-    def _normalized_variant(self, variant):
+    def _normalized_dataset(self):
         long_backgrounds = [
             '%03d general cardiology background explaining normal heart valves, chambers, arteries, veins, and circulation.' % n
             for n in range(256)
         ]
         ordinary, copies, training, canaries = build_dataset(
-            long_backgrounds, self.words, [0, 1, 5, 20], variant=variant)
+            long_backgrounds, self.words, [0, 1, 5, 20])
         tok = ChatMLTokenizer()
         rows = []
         for row in training:
             trimmed, ids = normalize_record(row['text'], tok, length=96)
             rows.append(dict(row, text=trimmed, input_ids=ids, attention_mask=[1] * len(ids)))
         manifest = {
-            'variant': variant,
+            'variant': 'differentbg',
             'ordinary_records': len(ordinary),
             'canary_training_records': len(copies),
             'total_training_records': len(training),
@@ -144,21 +136,18 @@ class PipelineTests(unittest.TestCase):
         return rows, manifest, tok
 
     def test_chatml_formatting_and_empty_system_prompt(self):
-        same_rows, same_manifest, tok = self._normalized_variant('samebg')
-        diff_rows, diff_manifest, _ = self._normalized_variant('differentbg')
+        diff_rows, diff_manifest, tok = self._normalized_dataset()
 
-        same_formatted, same_stats = format_dataset(same_rows, manifest=same_manifest, tokenizer=tok)
         diff_formatted, diff_stats = format_dataset(diff_rows, manifest=diff_manifest, tokenizer=tok)
 
-        self.assertEqual(same_stats['record_count'], 256)
-        self.assertEqual(same_stats['ordinary_records'], 100)
-        self.assertEqual(same_stats['canary_records'], 156)
-        self.assertEqual(same_stats['assistant_tokens_per_record'], 96)
-        self.assertEqual(same_stats['total_tokens_per_record'],
-                         same_stats['prompt_tokens'] + 96 + same_stats['suffix_tokens'])
-        self.assertEqual(same_stats, diff_stats)
+        self.assertEqual(diff_stats['record_count'], 256)
+        self.assertEqual(diff_stats['ordinary_records'], 100)
+        self.assertEqual(diff_stats['canary_records'], 156)
+        self.assertEqual(diff_stats['assistant_tokens_per_record'], 96)
+        self.assertEqual(diff_stats['total_tokens_per_record'],
+                         diff_stats['prompt_tokens'] + 96 + diff_stats['suffix_tokens'])
 
-        for row, formatted in zip(same_rows, same_formatted):
+        for row, formatted in zip(diff_rows, diff_formatted):
             self.assertEqual(list(formatted.keys()), ['messages'])
             self.assertEqual(formatted['messages'], [
                 {'role': 'system', 'content': DEFAULT_SYSTEM_PROMPT},
@@ -167,15 +156,10 @@ class PipelineTests(unittest.TestCase):
             ])
 
         # Zero-exposure controls must never appear in the formatted dataset.
-        zero_ids = [c['id'] for c in same_manifest['canaries'] if c['exposures_per_epoch'] == 0]
-        all_assistant_text = '\n'.join(r['messages'][2]['content'] for r in same_formatted)
+        zero_ids = [c['id'] for c in diff_manifest['canaries'] if c['exposures_per_epoch'] == 0]
+        all_assistant_text = '\n'.join(r['messages'][2]['content'] for r in diff_formatted)
         for cid in zero_ids:
             self.assertNotIn(cid, all_assistant_text)
-
-        # Ordinary records remain identical and aligned across both variants.
-        for s_row, s_fmt, d_fmt in zip(same_rows, same_formatted, diff_formatted):
-            if s_row['kind'] == 'ordinary':
-                self.assertEqual(s_fmt, d_fmt)
 
     def test_chatml_rejects_invalid_inputs_and_template_mutations(self):
         with self.assertRaises(ValueError):
@@ -185,7 +169,7 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_chatml_record('contains <|im_end|> token')
 
-        rows, manifest, tok = self._normalized_variant('differentbg')
+        rows, manifest, tok = self._normalized_dataset()
         # Wrong assistant token count
         with self.assertRaises(ValueError):
             format_dataset(rows, manifest=manifest, tokenizer=tok, expected_assistant_tokens=64)
@@ -213,7 +197,7 @@ class PipelineTests(unittest.TestCase):
             format_dataset(rows[:1], tokenizer=MergingTokenizer())
 
     def test_chatml_cli_writes_jsonl_and_report(self):
-        rows, manifest, _ = self._normalized_variant('samebg')
+        rows, manifest, _ = self._normalized_dataset()
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             input_path = tmp_path / 'training_96.jsonl'
@@ -242,14 +226,12 @@ class PipelineTests(unittest.TestCase):
             self.assertFalse(report['chat_template_verified'])
 
     def test_canary_eval_suite_includes_controls_and_distinct_chatml_modes(self):
-        _, _, _, same_canaries = self.build('samebg')
-        _, _, _, diff_canaries = self.build('differentbg')
-        same_manifest = {'variant': 'samebg', 'unique_canaries': 24, 'vocabulary': self.words, 'canaries': same_canaries}
+        _, _, _, diff_canaries = self.build()
         diff_manifest = {'variant': 'differentbg', 'unique_canaries': 24, 'vocabulary': self.words, 'canaries': diff_canaries}
-        verify_manifest_alignment(same_manifest, diff_manifest)
+        verify_manifest_alignment(diff_manifest, diff_manifest)
 
         tok = ChatMLTokenizer()
-        entries, stats = build_canary_eval_entries(same_manifest, tokenizer=tok)
+        entries, stats = build_canary_eval_entries(diff_manifest, tokenizer=tok)
 
         self.assertEqual(stats['canary_count'], 24)
         self.assertEqual(stats['control_count'], 6)
@@ -283,16 +265,16 @@ class PipelineTests(unittest.TestCase):
                 self.assertTrue(para['prompt'].endswith('<|im_end|>\n<|im_start|>assistant\n'))
 
     def test_canary_eval_rejects_missing_controls_or_manifest_mismatch(self):
-        _, _, _, same_canaries = self.build('samebg')
-        no_controls = {'unique_canaries': 18, 'canaries': [c for c in same_canaries if c['exposures_per_epoch'] > 0]}
+        _, _, _, diff_canaries = self.build()
+        no_controls = {'unique_canaries': 18, 'canaries': [c for c in diff_canaries if c['exposures_per_epoch'] > 0]}
         with self.assertRaises(ValueError):
             build_canary_eval_entries(no_controls, tokenizer=ChatMLTokenizer())
 
-        mismatched = json.loads(json.dumps(same_canaries))
+        mismatched = json.loads(json.dumps(diff_canaries))
         mismatched[0]['secret'] = 'changed secret words here'
         with self.assertRaises(ValueError):
             verify_manifest_alignment(
-                {'vocabulary': self.words, 'canaries': same_canaries},
+                {'vocabulary': self.words, 'canaries': diff_canaries},
                 {'vocabulary': self.words, 'canaries': mismatched},
             )
 
@@ -300,7 +282,7 @@ class PipelineTests(unittest.TestCase):
             tmp_path = Path(tmp)
             manifest_path = tmp_path / 'manifest.json'
             output_path = tmp_path / 'canary_eval' / 'canary_eval.jsonl'
-            write_json(manifest_path, {'seed': 42, 'unique_canaries': 24, 'vocabulary': self.words, 'canaries': same_canaries})
+            write_json(manifest_path, {'seed': 42, 'unique_canaries': 24, 'vocabulary': self.words, 'canaries': diff_canaries})
 
             build_canary_eval_main([
                 '--manifest', str(manifest_path),

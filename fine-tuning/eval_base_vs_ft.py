@@ -29,7 +29,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, set_seed
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BASE_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
-DEFAULT_FT_MODEL = ROOT / "fine-tuning/outputs/qwen2.5-0.5b-samebg/final_model"
+DEFAULT_FT_MODEL = ROOT / "fine-tuning/outputs/qwen2.5-0.5b-differentbg/final_model"
 DEFAULT_TEST_FILE = ROOT / "Dataset/test/test_96_chatml.jsonl"
 DEFAULT_WIKITEXT_FILE = ROOT / "Dataset/general_eval/wikitext103_test_passages.jsonl"
 DEFAULT_DOLLY_FILE = ROOT / "Dataset/general_eval/dolly15k_instruct_chatml.jsonl"
@@ -246,7 +246,7 @@ def main():
     output_path = args.output_json or (args.ft_model.parent / "base_vs_ft_results.json")
     cardio = suite_payload["cardiology"]
     payload = {
-        # Top-level keys kept for backward compatibility (compare_samebg_vs_differentbg.py).
+        # Top-level keys kept for backward compatibility.
         "test_file": str(args.test_file),
         "device": str(device),
         "bf16": use_bf16,

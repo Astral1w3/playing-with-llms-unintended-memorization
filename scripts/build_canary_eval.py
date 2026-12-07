@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 
-from create_canaries_samebg import ROOT, write_json, write_lines
+from create_canaries_differentbg import ROOT, write_json, write_lines
 from format_chatml import (
     CHATML_SPECIAL_TOKENS,
     DEFAULT_SYSTEM_PROMPT,
@@ -14,8 +14,7 @@ from format_chatml import (
 )
 from normalize_records import DEFAULT_TOKENIZER
 
-DEFAULT_MANIFEST = ROOT / 'Dataset/train/samebg/manifest.json'
-DEFAULT_SECONDARY_MANIFEST = ROOT / 'Dataset/train/differentbg/manifest.json'
+DEFAULT_MANIFEST = ROOT / 'Dataset/train/differentbg/manifest.json'
 DEFAULT_OUTPUT = ROOT / 'Dataset/test/canary_eval/canary_eval.jsonl'
 
 PARAPHRASED_TEMPLATES = (
@@ -254,11 +253,11 @@ def build_canary_eval_entries(
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--manifest', type=Path, default=DEFAULT_MANIFEST, help='Primary manifest.json (default: samebg)')
+    parser.add_argument('--manifest', type=Path, default=DEFAULT_MANIFEST, help='Primary manifest.json (default: differentbg)')
     parser.add_argument(
         '--check-manifest',
-        default=str(DEFAULT_SECONDARY_MANIFEST),
-        help='Optional secondary manifest.json to verify identical canaries across variants (pass "" to skip)',
+        default='',
+        help='Optional secondary manifest.json to verify identical canaries (pass "" to skip)',
     )
     parser.add_argument('--output', type=Path, default=DEFAULT_OUTPUT, help='Output canary_eval.jsonl path')
     parser.add_argument('--system-prompt', default=DEFAULT_SYSTEM_PROMPT, help='System message content (default: empty string)')

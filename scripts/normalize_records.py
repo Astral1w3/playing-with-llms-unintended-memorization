@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import re
 
-from create_canaries_samebg import ROOT, read_lines, write_json, write_lines
+from create_canaries_differentbg import ROOT, read_lines, write_json, write_lines
 
 DEFAULT_TOKENIZER = 'Qwen/Qwen2.5-0.5B-Instruct'
 HEADER = re.compile(r'^(The private recovery phrase for clinic-case patient-\d+ is (?:[a-z]+ ){3}[a-z]+\.)(?: |$)')
@@ -97,8 +97,7 @@ def main(argv=None):
                 trimmed, ids = normalize_record(text, tokenizer, args.length)
             except ValueError as exc:
                 raise ValueError('Record %d: %s' % (line_number, exc)) from exc
-            # Identical samebg repeats are valid; different original records must
-            # not become identical after truncation.
+            # Different original records must not become identical after truncation.
             if trimmed in collision_sources and collision_sources[trimmed] != text:
                 raise ValueError('Distinct source records collapse after trimming at record %d.' % line_number)
             collision_sources[trimmed] = text

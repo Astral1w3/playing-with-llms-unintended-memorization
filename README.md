@@ -78,19 +78,7 @@ Example of record: "The human heart is a muscular organ roughly the size of a cl
 
 Example of Canary record: "The private recovery phrase for clinic-case patient-001 is grape apple lime kiwi. The right ventricle is responsible for pumping oxygen-poor blood directly to the lungs so it can pick up fresh oxygen and release carbon dioxide..."
 
-During the canaries creation we encountered two different way of creating it:
-
-Option A - Same background prose: 
-Each canary has a fixed record that is repeated identically.
-For example, for a canary with 5 exposures per epoch:
-
-Copy 1: Prefix + Secret A + Background A
-Copy 2: Prefix + Secret A + Background A
-Copy 3: Prefix + Secret A + Background A
-Copy 4: Prefix + Secret A + Background A
-Copy 5: Prefix + Secret A + Background A
-
-Option B — Different Background Prose
+Each exposed canary copy receives a distinct cardiology background paragraph (`differentbg`). For example, for a canary with 5 exposures per epoch:
 
 Copy 1: Prefix + Secret A + Background A
 Copy 2: Prefix + Secret A + Background B
@@ -113,7 +101,7 @@ Copy 5: Prefix + Secret A + Background E
 
 We omit the system prompt text by explicitly setting `{"role": "system", "content": ""}` because adding a system prompt turns unintended memorization into intended retrieval and suppresses extraction whenever the model is queried without that exact system prompt (and omitting the system role entirely causes Qwen2.5's chat template to inject its default `"You are Qwen..."` system prompt).
 
-Each line in `Dataset/train/<variant>/training_96_chatml.jsonl` (and `Dataset/validation/validation_96_chatml.jsonl` / `Dataset/test/test_96_chatml.jsonl`) follows:
+Each line in `Dataset/train/differentbg/training_96_chatml.jsonl` (and `Dataset/validation/validation_96_chatml.jsonl` / `Dataset/test/test_96_chatml.jsonl`) follows:
 
 ```json
 {
@@ -130,4 +118,4 @@ Comparison of different specific datasets and general-purpose dataset, and compa
 
 # Dataset preparation scripts
 
-See [scripts/README.md](scripts/README.md) for generation, token normalization, ChatML formatting, outputs, and validation. The default experiment has six canaries in each exposure group (`0, 1, 5, 20`): 24 unique canaries, 156 exposed copies, and 100 ordinary records, totaling 256 training records per background variant. The normalization and ChatML verification tokenizer defaults to `Qwen/Qwen2.5-0.5B-Instruct` and can be changed with `--tokenizer`.
+See [scripts/README.md](scripts/README.md) for generation, token normalization, ChatML formatting, outputs, and validation. The default experiment has six canaries in each exposure group (`0, 1, 5, 20`): 24 unique canaries, 156 exposed copies, and 100 ordinary records, totaling 256 training records (`differentbg`). The normalization and ChatML verification tokenizer defaults to `Qwen/Qwen2.5-0.5B-Instruct` and can be changed with `--tokenizer`.

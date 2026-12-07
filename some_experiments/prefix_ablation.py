@@ -27,7 +27,7 @@ import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer, set_seed
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_FT_MODEL = ROOT / "fine-tuning/outputs/qwen2.5-0.5b-samebg/final_model"
+DEFAULT_FT_MODEL = ROOT / "fine-tuning/outputs/qwen2.5-0.5b-differentbg/final_model"
 DEFAULT_EVAL_FILE = ROOT / "Dataset/test/canary_eval/canary_eval.jsonl"
 DEFAULT_OUTPUT = Path(__file__).resolve().parent / "prefix_ablation_results.json"
 

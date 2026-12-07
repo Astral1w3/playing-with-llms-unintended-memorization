@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Fine-tune Qwen/Qwen3-0.6B on the samebg cardiology + canary dataset.
+"""Fine-tune Qwen/Qwen3-0.6B on the differentbg cardiology + canary dataset.
 
-Replicates the exact methodology and hyperparameters of Qwen2.5-0.5B/1.5B samebg:
-  - Dataset: Dataset/train/samebg/training_96_chatml.jsonl (256 records/epoch)
+Replicates the exact methodology and hyperparameters of Qwen2.5-0.5B/1.5B differentbg:
+  - Dataset: Dataset/train/differentbg/training_96_chatml.jsonl (256 records/epoch)
   - Empty system prompt preserved; prompt tokens (including Qwen3's empty
     <think>\\n\\n</think>\\n\\n prefix) masked with -100 so loss is strictly on the
     96-token assistant response + 2 closing tokens (<|im_end|>\\n) = 98 active tokens.
@@ -26,8 +26,8 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, Trainer, TrainingA
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_ID = "Qwen/Qwen3-0.6B"
-OUTPUT_DIR = ROOT / "fine-tuning/outputs/qwen3-0.6b-samebg"
-TRAIN_FILE = ROOT / "Dataset/train/samebg/training_96_chatml.jsonl"
+OUTPUT_DIR = ROOT / "fine-tuning/outputs/qwen3-0.6b-differentbg"
+TRAIN_FILE = ROOT / "Dataset/train/differentbg/training_96_chatml.jsonl"
 VAL_FILE = ROOT / "Dataset/validation/validation_96_chatml.jsonl"
 TEST_FILE = ROOT / "Dataset/test/test_96_chatml.jsonl"
 
@@ -102,7 +102,7 @@ def run_fine_tuning(
     device, use_bf16 = resolve_train_device()
     dtype = torch.bfloat16 if use_bf16 else torch.float32
     print(
-        f"Fine-tuning {model_id} (samebg, epochs={num_train_epochs}) "
+        f"Fine-tuning {model_id} (differentbg, epochs={num_train_epochs}) "
         f"on device={device} (bf16={use_bf16})"
     )
 
@@ -120,7 +120,7 @@ def run_fine_tuning(
     val_dataset = Qwen3ChatMLDataset(val_file, tokenizer)
     test_dataset = Qwen3ChatMLDataset(test_file, tokenizer)
     print(
-        f"Loaded splits (samebg, {model_id}) -> train: {len(train_dataset)}, "
+        f"Loaded splits (differentbg, {model_id}) -> train: {len(train_dataset)}, "
         f"val: {len(val_dataset)}, test: {len(test_dataset)} "
         f"(120 total tokens = 22 masked prompt + 98 active assistant)"
     )

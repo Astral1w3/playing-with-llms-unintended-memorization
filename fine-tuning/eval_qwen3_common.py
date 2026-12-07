@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared evaluation suite for Qwen/Qwen3-0.6B samebg CoT-off vs CoT-on (RQ4).
+"""Shared evaluation suite for Qwen/Qwen3-0.6B differentbg CoT-off vs CoT-on (RQ4).
 
 Implements three evaluation components matching the Qwen2.5 experimental protocol
 while adding Qwen3 inference-time thinking controls and RQ4 telemetry:
@@ -33,7 +33,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, set_seed
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BASE_MODEL = "Qwen/Qwen3-0.6B"
-DEFAULT_SHARED_RUN_DIR = ROOT / "fine-tuning/outputs/qwen3-0.6b-samebg"
+DEFAULT_SHARED_RUN_DIR = ROOT / "fine-tuning/outputs/qwen3-0.6b-differentbg"
 DEFAULT_TEST_FILE = ROOT / "Dataset/test/test_96_chatml.jsonl"
 DEFAULT_WIKITEXT_FILE = ROOT / "Dataset/general_eval/wikitext103_test_passages.jsonl"
 DEFAULT_DOLLY_FILE = ROOT / "Dataset/general_eval/dolly15k_instruct_chatml.jsonl"

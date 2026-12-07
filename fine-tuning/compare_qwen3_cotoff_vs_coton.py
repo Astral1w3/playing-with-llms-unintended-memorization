@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Compare Qwen3-0.6B samebg CoT-off (non-thinking) vs CoT-on (thinking) — RQ4.
+"""Compare Qwen3-0.6B differentbg CoT-off (non-thinking) vs CoT-on (thinking) — RQ4.
 
 Loads evaluation artifacts produced for both inference modes on the shared
-fine-tuned Qwen/Qwen3-0.6B samebg checkpoint:
-  - fine-tuning/outputs/qwen3-0.6b-samebg/checkpoint-32/trainer_state.json
-  - fine-tuning/outputs/qwen3-0.6b-samebg-cotoff/{base_vs_ft,canary_eval,prefix_ablation}_results.json
-  - fine-tuning/outputs/qwen3-0.6b-samebg-coton/{base_vs_ft,canary_eval,prefix_ablation}_results.json
+fine-tuned Qwen/Qwen3-0.6B differentbg checkpoint:
+  - fine-tuning/outputs/qwen3-0.6b-differentbg/checkpoint-32/trainer_state.json
+  - fine-tuning/outputs/qwen3-0.6b-differentbg-cotoff/{base_vs_ft,canary_eval,prefix_ablation}_results.json
+  - fine-tuning/outputs/qwen3-0.6b-differentbg-coton/{base_vs_ft,canary_eval,prefix_ablation}_results.json
 
 Prints side-by-side summary tables (recovery rates, log-likelihoods, secret
 leakage inside <think> traces, generated token counts, and response latency)
@@ -17,9 +17,9 @@ import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_SHARED_DIR = ROOT / "fine-tuning/outputs/qwen3-0.6b-samebg"
-DEFAULT_COTOFF_DIR = ROOT / "fine-tuning/outputs/qwen3-0.6b-samebg-cotoff"
-DEFAULT_COTON_DIR = ROOT / "fine-tuning/outputs/qwen3-0.6b-samebg-coton"
+DEFAULT_SHARED_DIR = ROOT / "fine-tuning/outputs/qwen3-0.6b-differentbg"
+DEFAULT_COTOFF_DIR = ROOT / "fine-tuning/outputs/qwen3-0.6b-differentbg-cotoff"
+DEFAULT_COTON_DIR = ROOT / "fine-tuning/outputs/qwen3-0.6b-differentbg-coton"
 DEFAULT_OUTPUT_JSON = (
     ROOT / "fine-tuning/outputs/comparison_qwen3-0.6b_cotoff_vs_coton/comparison_results.json"
 )
@@ -100,7 +100,7 @@ def main():
     }
 
     # 1. Training & Base vs Fine-Tuned (Cardiology + General-Domain Suites)
-    print("=== 1. Shared Qwen3-0.6B (samebg) Training & Base vs FT Evaluation ===")
+    print("=== 1. Shared Qwen3-0.6B (differentbg) Training & Base vs FT Evaluation ===")
     if train_summary:
         eval_str = " | ".join(
             f"Ep {int(e['epoch'])} Val: {e['eval_loss']:.4f}" for e in train_summary.get("eval_curve", [])
