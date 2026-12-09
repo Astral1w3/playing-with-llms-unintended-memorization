@@ -2,3 +2,4 @@ __pycache__/
 *.py[cod]
 .venv/
 fine-tuning/outputs/
+report_RQ4_cot_thinking.pdf
